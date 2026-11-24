@@ -1,0 +1,23 @@
+[package]
+name = "kernel_rs"
+version = "0.1.0"
+edition = "2024"
+# The kernel is only the static library; never treat src/*.rs as binaries.
+autobins = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+# Fat LTO merges libcore into this crate's object so unused parts of it
+# (e.g. float formatting reached from panic paths) are dropped. Without
+# it, ld links core's whole object as soon as any core symbol is used.
+lto = true
+codegen-units = 1

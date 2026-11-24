@@ -1,6 +1,7 @@
+// An open file. Reference counts are kept by the file table in
+// rust/src/file.rs, which mirrors this layout.
 struct file {
   enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE } type;
-  int ref; // reference count
   char readable;
   char writable;
   struct pipe *pipe; // FD_PIPE
@@ -13,11 +14,11 @@ struct file {
 #define minor(dev)  ((dev) & 0xFFFF)
 #define mkdev(m, n) ((uint)((m) << 16 | (n)))
 
-// in-memory copy of an inode
+// in-memory copy of an inode. Reference counts are kept by the inode
+// table in rust/src/fs.rs, which mirrors this layout.
 struct inode {
   uint dev;              // Device number
   uint inum;             // Inode number
-  int ref;               // Reference count
   struct sleeplock lock; // protects everything below here
   int valid;             // inode has been read from disk?
 
