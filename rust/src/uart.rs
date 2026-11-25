@@ -3,7 +3,7 @@
 //! Rust port of kernel/uart.c. The transmit state lives in a
 //! `SpinLock<Tx>`, so it can only be touched with the lock held.
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_int, c_void};
 use core::ptr;
 
 use crate::ffi;
@@ -63,8 +63,7 @@ fn panicked() -> bool {
     PANICKED.load(Ordering::Relaxed)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn uartinit() {
+pub fn uartinit() {
     // disable interrupts.
     write_reg(IER, 0x00);
 
@@ -93,9 +92,7 @@ pub extern "C" fn uartinit() {
 // transmit buf[] to the uart. it blocks if the
 // uart is busy, so it cannot be called from
 // interrupts, only from write() system calls.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn uartwrite(buf: *const c_char, n: c_int) {
-    let buf = unsafe { core::slice::from_raw_parts(buf as *const u8, n.max(0) as usize) };
+pub fn uartwrite(buf: &[u8]) {
 
     let mut tx = TX.lock();
     for &c in buf {
@@ -103,9 +100,9 @@ pub unsafe extern "C" fn uartwrite(buf: *const c_char, n: c_int) {
             // wait for a UART interrupt to set busy to false.
             // sleep_prepare() runs with the lock held, so a wakeup
             // between release and sleep() is not lost.
-            unsafe { ffi::sleep_prepare(tx_chan()) };
+            ffi::sleep_prepare(tx_chan());
             drop(tx);
-            unsafe { ffi::sleep() };
+            ffi::sleep();
             tx = TX.lock();
         }
         write_reg(THR, c);
@@ -117,8 +114,7 @@ pub unsafe extern "C" fn uartwrite(buf: *const c_char, n: c_int) {
 // interrupts, for use by kernel printk() and
 // to echo characters. it spins waiting for the uart's
 // output register to be empty.
-#[unsafe(no_mangle)]
-pub extern "C" fn uartputc_sync(c: c_int) {
+pub fn uartputc_sync(c: c_int) {
     if !panicking() {
         push_off();
     }
@@ -152,8 +148,7 @@ fn uartgetc() -> Option<u8> {
 // handle a uart interrupt, raised because input has
 // arrived, or the uart is ready for more output, or
 // both. called from devintr().
-#[unsafe(no_mangle)]
-pub extern "C" fn uartintr() {
+pub fn uartintr() {
     read_reg(ISR); // acknowledge the interrupt
 
     {
@@ -161,7 +156,7 @@ pub extern "C" fn uartintr() {
         if read_reg(LSR) & LSR_TX_IDLE != 0 {
             // UART finished transmitting; wake up sending thread.
             tx.busy = false;
-            unsafe { ffi::wakeup(tx_chan()) };
+            ffi::wakeup(tx_chan());
         }
     }
 

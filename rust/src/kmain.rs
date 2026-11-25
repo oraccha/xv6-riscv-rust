@@ -23,7 +23,7 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 // start() jumps here in supervisor mode on all CPUs.
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
-    if unsafe { cpuid() } == 0 {
+    if cpuid() == 0 {
         consoleinit();
         printkinit();
         printk!("\n");
@@ -49,7 +49,7 @@ pub extern "C" fn main() -> ! {
             core::hint::spin_loop();
         }
 
-        printk!("hart {} starting\n", unsafe { cpuid() });
+        printk!("hart {} starting\n", cpuid());
         kvminithart(); // turn on paging
         trapinithart(); // install kernel trap vector
         plicinithart(); // ask PLIC for device interrupts

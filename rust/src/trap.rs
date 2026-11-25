@@ -10,16 +10,16 @@ use core::ptr::addr_of_mut;
 use crate::ffi::{self, kpanic};
 use crate::param::{PGSIZE, TRAMPOLINE};
 use crate::plic::{plic_claim, plic_complete};
-use crate::proc::{kexit, setkilled, yield_};
+use crate::proc::{kexit, yield_};
 use crate::riscv::{
-    SSTATUS_SPIE, SSTATUS_SPP, intr_get, intr_off, intr_on, make_satp, r_satp, r_scause, r_sepc, r_sstatus, r_stval,
+    SSTATUS_SPIE, SSTATUS_SPP, intr_get, intr_off, intr_on, r_satp, r_scause, r_sepc, r_sstatus, r_stval,
     r_time, r_tp, w_sepc, w_sstatus, w_stimecmp, w_stvec,
 };
 use crate::spinlock::SpinLock;
 use crate::syscall::syscall;
 use crate::uart::uartintr;
 use crate::virtio_disk::virtio_disk_intr;
-use crate::vm::vmfault;
+use crate::vm::UserAddr;
 
 // Device interrupt numbers (memlayout.h)
 const UART0_IRQ: i32 = 10;
@@ -47,14 +47,12 @@ unsafe extern "C" {
     static mut uservec: [u8; 0];
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn trapinit() {
+pub fn trapinit() {
     // TICKS is initialized statically.
 }
 
 // set up to take exceptions and traps while in the kernel.
-#[unsafe(no_mangle)]
-pub extern "C" fn trapinithart() {
+pub fn trapinithart() {
     w_stvec(kernelvec as *const () as u64);
 }
 
@@ -80,28 +78,26 @@ pub extern "C" fn usertrap() -> u64 {
     // since we're now in the kernel.
     w_stvec(kernelvec as *const () as u64); //DOC: kernelvec
 
-    // Raw pointers, re-read at each use: syscall() can replace
-    // p->pagetable and the trapframe contents (exec), so no reference
-    // to the proc may be held across it.
-    let p = unsafe { ffi::myproc() };
+    // syscall() can replace the page table and the trapframe contents
+    // (exec); d's accessors read them anew at each use.
+    let p = ffi::current();
+    let d = p.data();
 
-    unsafe {
-        // save user program counter.
-        (*(*p).trapframe).epc = r_sepc();
-    }
+    // save user program counter.
+    d.trapframe().epc.set(r_sepc());
 
     let scause = r_scause();
     let mut which = None;
     if scause == SCAUSE_ECALL_FROM_U {
         // system call
 
-        if unsafe { ffi::killed(p) } != 0 {
+        if p.killed() {
             kexit(-1);
         }
 
         // sepc points to the ecall instruction,
         // but we want to return to the next instruction.
-        unsafe { (*(*p).trapframe).epc += 4 };
+        d.trapframe().epc.set(d.trapframe().epc.get() + 4);
 
         // an interrupt will change sepc, scause, and sstatus,
         // so enable only now that we're done with those registers.
@@ -111,18 +107,16 @@ pub extern "C" fn usertrap() -> u64 {
     } else if let Some(intr) = devintr() {
         which = Some(intr);
     } else if (scause == SCAUSE_STORE_PAGE_FAULT || scause == SCAUSE_LOAD_PAGE_FAULT)
-        && unsafe { vmfault((*p).pagetable, (*p).sz, r_stval() as usize, (scause == SCAUSE_LOAD_PAGE_FAULT) as i32) } != 0
+        && d.fault(UserAddr(r_stval() as usize))
     {
         // page fault on lazily-allocated page
     } else {
-        unsafe {
-            printk!("usertrap(): unexpected scause 0x{:x} pid={}\n", scause, (*p).pid);
-            printk!("            sepc=0x{:x} stval=0x{:x}\n", r_sepc(), r_stval());
-            setkilled(p);
-        }
+        printk!("usertrap(): unexpected scause 0x{:x} pid={}\n", scause, p.pid());
+        printk!("            sepc=0x{:x} stval=0x{:x}\n", r_sepc(), r_stval());
+        p.setkilled();
     }
 
-    if unsafe { ffi::killed(p) } != 0 {
+    if p.killed() {
         kexit(-1);
     }
 
@@ -135,16 +129,15 @@ pub extern "C" fn usertrap() -> u64 {
 
     // the user page table to switch to, for trampoline.S
     // return to trampoline.S; satp value in a0.
-    make_satp(unsafe { (*p).pagetable } as usize)
+    d.satp()
 }
 
 //
 // set up trapframe and control registers for a return to user space
 //
-#[unsafe(no_mangle)]
-pub extern "C" fn prepare_return() {
-    let p = unsafe { ffi::myproc() };
-    let tf = unsafe { &mut *(*p).trapframe };
+pub fn prepare_return() {
+    let p = ffi::current();
+    let tf = p.data().trapframe();
 
     // we're about to switch the destination of traps from
     // kerneltrap() to usertrap(). because a trap from kernel
@@ -157,10 +150,10 @@ pub extern "C" fn prepare_return() {
 
     // set up trapframe values that uservec will need when
     // the process next traps into the kernel.
-    tf.kernel_satp = r_satp(); // kernel page table
-    tf.kernel_sp = (unsafe { (*p).kstack } + PGSIZE) as u64; // process's kernel stack
-    tf.kernel_trap = usertrap as *const () as u64;
-    tf.kernel_hartid = r_tp(); // hartid for cpuid()
+    tf.kernel_satp.set(r_satp()); // kernel page table
+    tf.kernel_sp.set((p.kstack() + PGSIZE) as u64); // process's kernel stack
+    tf.kernel_trap.set(usertrap as *const () as u64);
+    tf.kernel_hartid.set(r_tp()); // hartid for cpuid()
 
     // set up the registers that trampoline.S's sret will use
     // to get to user space.
@@ -172,7 +165,7 @@ pub extern "C" fn prepare_return() {
     w_sstatus(x);
 
     // set S Exception Program Counter to the saved user pc.
-    w_sepc(tf.epc);
+    w_sepc(tf.epc.get());
 }
 
 // interrupts and exceptions from kernel code go here via kernelvec,
@@ -197,7 +190,7 @@ pub extern "C" fn kerneltrap() {
     };
 
     // give up the CPU if this is a timer interrupt.
-    if which == Intr::Timer && !unsafe { ffi::myproc() }.is_null() {
+    if which == Intr::Timer && ffi::myproc().is_some() {
         yield_();
     }
 
@@ -208,10 +201,10 @@ pub extern "C" fn kerneltrap() {
 }
 
 fn clockintr() {
-    if unsafe { ffi::cpuid() } == 0 {
+    if (ffi::cpuid()) == 0 {
         let mut ticks = TICKS.lock();
         *ticks = ticks.wrapping_add(1);
-        unsafe { ffi::wakeup(ticks_chan(&ticks)) };
+        ffi::wakeup(ticks_chan(&ticks));
     }
 
     // ask for the next timer interrupt. this also clears

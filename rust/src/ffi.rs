@@ -1,7 +1,6 @@
-//! Declarations of C kernel functions and data used from Rust, plus
-//! re-exports of the Rust replacements for C functions that the other
-//! modules used to declare here. Keep these in sync with kernel/defs.h
-//! and the C headers.
+//! Linker-script and assembly symbols, the on-disk superblock, and
+//! re-exports of functions that modules used to declare here as C
+//! functions while the port was in progress.
 
 
 /// struct superblock (kernel/fs.h): the on-disk superblock.
@@ -18,12 +17,15 @@ pub struct Superblock {
     pub bmapstart: u32,  // Block number of first free map block
 }
 
+// Plain data: u32s only.
+unsafe impl crate::bio::Pod for Superblock {}
+
 pub use crate::exec::kexec;
 pub use crate::printk::kpanic;
 pub use crate::file::File;
 // Formerly in proc.c.
 pub use crate::proc::{
-    Cpu, NOFILE, Proc, cpuid, either_copyin, either_copyout, killed, mycpu, myproc, proc_mapstacks, procdump, sleep,
+    Cpu, NOFILE, Proc, cpuid, current, mycpu, myproc, proc_mapstacks, procdump, sleep,
     sleep_prepare, wakeup,
 };
 

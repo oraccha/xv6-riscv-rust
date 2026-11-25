@@ -2,9 +2,9 @@
 //!
 //! This crate is built as a static library and linked with the
 //! remaining assembly (entry.S, swtch.S, trampoline.S, kernelvec.S).
-//! Each module is a port of the C file of the same name; the functions
-//! the assembly and the C headers refer to keep their C names and
-//! signatures.
+//! Each module is a port of the C file of the same name. Only the
+//! functions the assembly or the compiler call (start, main, usertrap,
+//! kerneltrap, forkret, mem*) and stack0 keep C names and the C ABI.
 
 #![no_std]
 // string.rs defines memset/memcpy/memmove/memcmp themselves; keep LLVM

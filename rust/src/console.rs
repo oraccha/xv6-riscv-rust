@@ -10,15 +10,14 @@
 //! Rust port of kernel/console.c. The input line buffer lives in a
 //! `SpinLock<Cons>`.
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_int, c_void};
 
 use crate::ffi;
-use crate::file::devsw;
 use crate::spinlock::SpinLock;
+use crate::vm::UserAddr;
 use crate::uart::{uartinit, uartputc_sync, uartwrite};
 
 const BACKSPACE: c_int = 0x100; // erase the last output character
-const CONSOLE: usize = 1; // major device number of the console (file.h)
 
 // Control-x
 const fn ctrl(x: u8) -> c_int {
@@ -31,8 +30,7 @@ const fn ctrl(x: u8) -> c_int {
 // interrupts, e.g. by printk and to echo input
 // characters.
 //
-#[unsafe(no_mangle)]
-pub extern "C" fn consputc(c: c_int) {
+pub fn consputc(c: c_int) {
     if c == BACKSPACE {
         // if the user typed backspace, overwrite with a space.
         uartputc_sync(b'\x08' as c_int);
@@ -78,17 +76,16 @@ static CONS: SpinLock<Cons> = SpinLock::new(
 // user write() system calls to the console go here.
 // uses sleep() and UART interrupts.
 //
-unsafe extern "C" fn consolewrite(user_src: c_int, src: usize, n: c_int) -> c_int {
+pub fn consolewrite(src: UserAddr, n: c_int) -> c_int {
     let mut buf = [0u8; 32]; // move batches from user space to uart.
     let mut i = 0;
 
     while i < n {
         let nn = (n - i).min(buf.len() as c_int);
-        let r = unsafe { ffi::either_copyin(buf.as_mut_ptr() as *mut c_void, user_src, src + i as usize, nn as usize) };
-        if r == -1 {
+        if ffi::current().data().copyin(&mut buf[..nn as usize], src + i as usize) < 0 {
             break;
         }
-        unsafe { uartwrite(buf.as_ptr() as *const c_char, nn) };
+        uartwrite(&buf[..nn as usize]);
         i += nn;
     }
 
@@ -97,11 +94,9 @@ unsafe extern "C" fn consolewrite(user_src: c_int, src: usize, n: c_int) -> c_in
 
 //
 // user read()s from the console go here.
-// copy (up to) a whole input line to dst.
-// user_dst indicates whether dst is a user
-// or kernel address.
+// copy (up to) a whole input line to the user address dst.
 //
-unsafe extern "C" fn consoleread(user_dst: c_int, dst: usize, n: c_int) -> c_int {
+pub fn consoleread(dst: UserAddr, n: c_int) -> c_int {
     let target = n;
     let (mut dst, mut n) = (dst, n);
 
@@ -110,12 +105,12 @@ unsafe extern "C" fn consoleread(user_dst: c_int, dst: usize, n: c_int) -> c_int
         // wait until interrupt handler has put some
         // input into cons.buffer.
         while cons.r == cons.w {
-            if unsafe { ffi::killed(ffi::myproc()) } != 0 {
+            if ffi::current().killed() {
                 return -1;
             }
-            unsafe { ffi::sleep_prepare(cons.read_chan()) };
+            ffi::sleep_prepare(cons.read_chan());
             drop(cons);
-            unsafe { ffi::sleep() };
+            ffi::sleep();
             cons = CONS.lock();
         }
 
@@ -133,7 +128,7 @@ unsafe extern "C" fn consoleread(user_dst: c_int, dst: usize, n: c_int) -> c_int
         }
 
         // copy the input byte to the user-space buffer.
-        if unsafe { ffi::either_copyout(user_dst, dst, &raw const c as *const c_void, 1) } == -1 {
+        if ffi::current().data().copyout(dst, &[c]) < 0 {
             break;
         }
 
@@ -156,8 +151,7 @@ unsafe extern "C" fn consoleread(user_dst: c_int, dst: usize, n: c_int) -> c_int
 // do erase/kill processing, append to cons.buf,
 // wake up consoleread() if a whole line has arrived.
 //
-#[unsafe(no_mangle)]
-pub extern "C" fn consoleintr(c: c_int) {
+pub fn consoleintr(c: c_int) {
     let mut cons = CONS.lock();
 
     const CTRL_P: c_int = ctrl(b'P');
@@ -166,7 +160,7 @@ pub extern "C" fn consoleintr(c: c_int) {
     const DELETE: c_int = 0x7f;
 
     match c {
-        CTRL_P => unsafe { ffi::procdump() }, // Print process list.
+        CTRL_P => ffi::procdump(), // Print process list.
         CTRL_U => {
             // Kill line.
             while cons.e != cons.w && cons.at(cons.e.wrapping_sub(1)) != b'\n' {
@@ -197,24 +191,18 @@ pub extern "C" fn consoleintr(c: c_int) {
                     // wake up consoleread() if a whole line (or end-of-file)
                     // has arrived.
                     cons.w = cons.e;
-                    unsafe { ffi::wakeup(cons.read_chan()) };
+                    ffi::wakeup(cons.read_chan());
                 }
             }
         }
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn consoleinit() {
+pub fn consoleinit() {
     // CONS's lock is initialized statically.
 
     uartinit();
 
-    // connect read and write system calls
-    // to consoleread and consolewrite.
-    unsafe {
-        let console = (&raw mut devsw as *mut crate::file::Devsw).add(CONSOLE);
-        (*console).read = Some(consoleread);
-        (*console).write = Some(consolewrite);
-    }
+    // The read and write system calls reach consoleread and
+    // consolewrite through file.rs's DEVSW, which names them statically.
 }

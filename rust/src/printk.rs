@@ -84,7 +84,6 @@ fn panic(info: &PanicInfo) -> ! {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn printkinit() {
+pub fn printkinit() {
     // PR is initialized statically.
 }

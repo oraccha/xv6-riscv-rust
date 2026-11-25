@@ -34,18 +34,16 @@ fn read_reg(addr: usize) -> u32 {
 }
 
 fn cpuid() -> usize {
-    unsafe { ffi::cpuid() as usize }
+    ffi::cpuid() as usize
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn plicinit() {
+pub fn plicinit() {
     // set desired IRQ priorities non-zero (otherwise disabled).
     write_reg(PLIC + UART0_IRQ * 4, 1);
     write_reg(PLIC + VIRTIO0_IRQ * 4, 1);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn plicinithart() {
+pub fn plicinithart() {
     let hart = cpuid();
 
     // set enable bits for this hart's S-mode
@@ -57,13 +55,11 @@ pub extern "C" fn plicinithart() {
 }
 
 // ask the PLIC what interrupt we should serve.
-#[unsafe(no_mangle)]
-pub extern "C" fn plic_claim() -> c_int {
+pub fn plic_claim() -> c_int {
     read_reg(plic_sclaim(cpuid())) as c_int
 }
 
 // tell the PLIC we've served this IRQ.
-#[unsafe(no_mangle)]
-pub extern "C" fn plic_complete(irq: c_int) {
+pub fn plic_complete(irq: c_int) {
     write_reg(plic_sclaim(cpuid()), irq as u32);
 }

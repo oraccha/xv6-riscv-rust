@@ -1,94 +1,104 @@
 //! Support functions for system calls that involve file descriptors.
 //!
-//! Rust port of kernel/file.c. `struct file` keeps its C layout because
-//! sysfile.c fills in and reads its fields, but the reference counts of
-//! the file table live in a `SpinLock<Table>` here (as in bio.rs and
-//! fs.rs). The device switch table `devsw` is exported under its C name
-//! so that console.c can register itself.
+//! Rust port of kernel/file.c. An open file is a `File`, made whole
+//! before it enters the file table and not changed afterwards (except
+//! for the offset of an inode file, under the inode's lock). A
+//! reference to a table entry is a `FileRef`: `Clone` is filedup() and
+//! dropping the last one is fileclose(), which closes the pipe end or
+//! puts the inode. As in bio.rs and fs.rs, the reference counts are in
+//! a `SpinLock<Table>`.
 
-use core::ffi::{c_char, c_int, c_short, c_void};
-use core::mem::size_of;
-use core::ptr;
+use core::cell::UnsafeCell;
+use core::ffi::{c_int, c_short};
+use core::ops::Deref;
+use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::bio::BSIZE;
+use crate::bio::{BSIZE, bytes_of};
+use crate::console::{consoleread, consolewrite};
 use crate::ffi::{self, kpanic};
-use crate::fs::{Inode, Stat, ilock, iput, iunlock, readi, stati, writei};
+use crate::fs::IRef;
 use crate::log::{begin_op, end_op};
-use crate::pipe::{pipeclose, piperead, pipewrite};
+use crate::pipe::PipeEnd;
 use crate::spinlock::SpinLock;
-use crate::vm::copyout;
+use crate::vm::UserAddr;
 
 const NFILE: usize = 100; // open files per system (param.h)
 const NDEV: usize = 10; // maximum major device number (param.h)
 const MAXOPBLOCKS: usize = 10; // max # of blocks any FS op writes (param.h)
+pub const CONSOLE: usize = 1; // major device number of the console (file.h)
 
-// enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE } (file.h)
-pub const FD_NONE: c_int = 0;
-pub const FD_PIPE: c_int = 1;
-pub const FD_INODE: c_int = 2;
-pub const FD_DEVICE: c_int = 3;
+/// What an open file reads and writes (FD_PIPE, FD_INODE, FD_DEVICE).
+pub enum Kind {
+    Pipe(PipeEnd),
+    Inode {
+        ip: IRef,
+        // Changed only while holding ip's lock; atomic only so that
+        // the File can be shared.
+        off: AtomicU32,
+    },
+    Device {
+        ip: IRef,
+        major: c_short,
+    },
+}
 
 /// struct file (kernel/file.h)
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct File {
-    pub ty: c_int, // FD_NONE, FD_PIPE, ...
-    pub readable: c_char,
-    pub writable: c_char,
-    pub pipe: *mut c_void, // struct pipe * (opaque; see pipe.rs): FD_PIPE
-    pub ip: *mut Inode,    // FD_INODE and FD_DEVICE
-    pub off: u32,          // FD_INODE
-    pub major: c_short,    // FD_DEVICE
+    pub readable: bool,
+    pub writable: bool,
+    pub kind: Kind,
 }
-
-const _: () = {
-    use core::mem::offset_of;
-    assert!(size_of::<File>() == 32);
-    assert!(offset_of!(File, readable) == 4);
-    assert!(offset_of!(File, writable) == 5);
-    assert!(offset_of!(File, pipe) == 8);
-    assert!(offset_of!(File, ip) == 16);
-    assert!(offset_of!(File, off) == 24);
-    assert!(offset_of!(File, major) == 28);
-};
 
 impl File {
-    const fn zeroed() -> Self {
-        File {
-            ty: FD_NONE,
-            readable: 0,
-            writable: 0,
-            pipe: ptr::null_mut(),
-            ip: ptr::null_mut(),
-            off: 0,
-            major: 0,
+    /// The inode of an FD_INODE or FD_DEVICE file.
+    fn inode(&self) -> Option<&IRef> {
+        match &self.kind {
+            Kind::Inode { ip, .. } | Kind::Device { ip, .. } => Some(ip),
+            Kind::Pipe(_) => None,
         }
     }
-
-    /// The devsw entry for this device file, if the major number is valid.
-    fn dev(&self) -> Option<&'static Devsw> {
-        let major = usize::try_from(self.major).ok().filter(|&m| m < NDEV)?;
-        Some(unsafe { &*(&raw const devsw as *const Devsw).add(major) })
-    }
 }
+
+/// A device's read or write function: (user_addr, n) -> bytes or -1.
+pub type DevFn = fn(UserAddr, c_int) -> c_int;
 
 /// map major device number to device functions (struct devsw).
-#[repr(C)]
 pub struct Devsw {
-    pub read: Option<unsafe extern "C" fn(c_int, usize, c_int) -> c_int>,
-    pub write: Option<unsafe extern "C" fn(c_int, usize, c_int) -> c_int>,
+    pub read: Option<DevFn>,
+    pub write: Option<DevFn>,
 }
 
-#[unsafe(no_mangle)]
-pub static mut devsw: [Devsw; NDEV] = [const {
-    Devsw {
-        read: None,
-        write: None,
-    }
-}; NDEV];
+static DEVSW: [Devsw; NDEV] = {
+    let mut devsw = [const {
+        Devsw {
+            read: None,
+            write: None,
+        }
+    }; NDEV];
+    devsw[CONSOLE] = Devsw {
+        read: Some(consoleread),
+        write: Some(consolewrite),
+    };
+    devsw
+};
 
-// The open files. C code gets `struct file *` pointers into this array.
-static mut FILES: [File; NFILE] = [const { File::zeroed() }; NFILE];
+/// The devsw entry for a major device number, if it is valid.
+fn devsw(major: c_short) -> Option<&'static Devsw> {
+    DEVSW.get(usize::try_from(major).ok()?)
+}
+
+/// An entry of the file table. The File is Some exactly while the
+/// entry's reference count is nonzero.
+struct Slot(UnsafeCell<Option<File>>);
+
+// The File in a slot is written only by filealloc(), when its count
+// goes from 0 to 1, and taken only by the drop of the last FileRef,
+// when it goes from 1 to 0, both while holding FTABLE; in between it is
+// only read, through FileRefs.
+unsafe impl Sync for Slot {}
+
+// The open files.
+static FILES: [Slot; NFILE] = [const { Slot(UnsafeCell::new(None)) }; NFILE];
 
 /// File table bookkeeping, protected by the ftable lock.
 struct Table {
@@ -97,153 +107,133 @@ struct Table {
 
 static FTABLE: SpinLock<Table> = SpinLock::new(c"ftable", Table { refs: [0; NFILE] });
 
-fn file_ptr(i: usize) -> *mut File {
-    unsafe { (&raw mut FILES as *mut File).add(i) }
+pub fn fileinit() {
+    // FTABLE and FILES are initialized statically.
 }
 
-fn file_index(f: *mut File) -> usize {
-    let i = (f as usize).wrapping_sub(file_ptr(0) as usize) / size_of::<File>();
-    if i >= NFILE || file_ptr(i) != f {
-        kpanic(c"file: not a file");
-    }
-    i
+/// A counted reference to an open file. Dereferences to the File.
+pub struct FileRef {
+    i: u32, // (u32, so an ofile slot stays 8 bytes)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn fileinit() {
-    // FTABLE is initialized statically.
-}
-
-// Allocate a file structure.
-#[unsafe(no_mangle)]
-pub extern "C" fn filealloc() -> *mut File {
+// Allocate a file structure holding f. If the table is full, f is
+// dropped, which closes what it holds: the caller of a filealloc() for
+// an inode file must be in a transaction.
+pub fn filealloc(f: File) -> Option<FileRef> {
     let mut table = FTABLE.lock();
-    match table.refs.iter().position(|&r| r == 0) {
-        Some(i) => {
-            table.refs[i] = 1;
-            file_ptr(i)
+    let i = table.refs.iter().position(|&r| r == 0)?;
+    table.refs[i] = 1;
+    // The count was 0, so no FileRef to entry i exists (see Slot).
+    unsafe { *FILES[i].0.get() = Some(f) };
+    Some(FileRef { i: i as u32 })
+}
+
+impl Deref for FileRef {
+    type Target = File;
+    fn deref(&self) -> &File {
+        // While a FileRef exists the count is nonzero, so the File is
+        // there and nothing changes it.
+        match unsafe { &*FILES[self.i as usize].0.get() } {
+            Some(f) => f,
+            None => kpanic(c"file: empty slot"),
         }
-        None => ptr::null_mut(),
     }
 }
 
-// Increment ref count for file f.
-#[unsafe(no_mangle)]
-pub extern "C" fn filedup(f: *mut File) -> *mut File {
-    let i = file_index(f);
-    let mut table = FTABLE.lock();
-    if table.refs[i] < 1 {
-        kpanic(c"filedup");
-    }
-    table.refs[i] += 1;
-    f
-}
-
-// Close file f.  (Decrement ref count, close when reaches 0.)
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fileclose(f: *mut File) {
-    let i = file_index(f);
-    let ff = {
+// Increment ref count for file f. (filedup)
+impl Clone for FileRef {
+    fn clone(&self) -> FileRef {
         let mut table = FTABLE.lock();
-        if table.refs[i] < 1 {
-            kpanic(c"fileclose");
+        if table.refs[self.i as usize] < 1 {
+            kpanic(c"filedup");
         }
-        table.refs[i] -= 1;
-        if table.refs[i] > 0 {
-            return;
-        }
-        // Last reference: take a copy and free the slot before doing
-        // anything that might sleep.
-        unsafe {
-            let ff = *f;
-            (*f).ty = FD_NONE;
-            ff
-        }
-    };
+        table.refs[self.i as usize] += 1;
+        FileRef { i: self.i }
+    }
+}
 
-    match ff.ty {
-        FD_PIPE => unsafe { pipeclose(ff.pipe as *mut crate::pipe::Pipe, ff.writable as c_int) },
-        FD_INODE | FD_DEVICE => {
-            begin_op();
-            unsafe { iput(ff.ip) };
-            end_op();
+// Close file f.  (Decrement ref count, close when reaches 0.) (fileclose)
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        let f = {
+            let mut table = FTABLE.lock();
+            if table.refs[self.i as usize] < 1 {
+                kpanic(c"fileclose");
+            }
+            table.refs[self.i as usize] -= 1;
+            if table.refs[self.i as usize] > 0 {
+                return;
+            }
+            // Last reference: take the File and free the slot before
+            // doing anything that might sleep. This was the only
+            // FileRef, and we still hold FTABLE.
+            unsafe { (*FILES[self.i as usize].0.get()).take() }
+        };
+        let Some(f) = f else { kpanic(c"fileclose: empty slot") };
+
+        match f.kind {
+            Kind::Pipe(end) => drop(end), // pipeclose
+            Kind::Inode { ip, .. } | Kind::Device { ip, .. } => {
+                begin_op();
+                drop(ip); // iput
+                end_op();
+            }
         }
-        _ => {}
     }
 }
 
 // Get metadata about file f.
 // addr is a user virtual address, pointing to a struct stat.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn filestat(f: *mut File, addr: usize) -> c_int {
-    let f = unsafe { &*f };
-    if f.ty != FD_INODE && f.ty != FD_DEVICE {
+pub fn filestat(f: &File, addr: UserAddr) -> c_int {
+    let Some(ip) = f.inode() else { return -1 };
+    let st = ip.lock().stat();
+    if ffi::current().data().copyout(addr, bytes_of(&st)) < 0 {
         return -1;
-    }
-
-    let mut st = Stat {
-        dev: 0,
-        ino: 0,
-        ty: 0,
-        nlink: 0,
-        size: 0,
-    };
-    unsafe {
-        ilock(f.ip);
-        stati(f.ip, &mut st);
-        iunlock(f.ip);
-        let p = ffi::myproc();
-        if copyout((*p).pagetable, (*p).sz, addr, &raw const st as *const c_char, size_of::<Stat>()) < 0 {
-            return -1;
-        }
     }
     0
 }
 
 // Read from file f.
 // addr is a user virtual address.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fileread(f: *mut File, addr: usize, n: c_int) -> c_int {
-    let f = unsafe { &mut *f };
-    if f.readable == 0 || n < 0 {
+pub fn fileread(f: &File, addr: UserAddr, n: c_int) -> c_int {
+    if !f.readable || n < 0 {
         return -1;
     }
 
-    match f.ty {
-        FD_PIPE => unsafe { piperead(f.pipe as *mut crate::pipe::Pipe, addr, n) },
-        FD_DEVICE => match f.dev().and_then(|d| d.read) {
-            Some(read) => unsafe { read(1, addr, n) },
+    match &f.kind {
+        Kind::Pipe(end) => end.read(addr, n),
+        Kind::Device { major, .. } => match devsw(*major).and_then(|d| d.read) {
+            Some(read) => read(addr, n),
             None => -1,
         },
-        FD_INODE => unsafe {
-            ilock(f.ip);
-            let r = readi(f.ip, 1, addr, f.off, n as u32);
+        Kind::Inode { ip, off } => {
+            // off is shared with the other processes that have f open,
+            // so update it while holding the inode lock.
+            let mut ip = ip.lock();
+            let o = off.load(Ordering::Relaxed);
+            let r = ip.read_user(addr, o, n as u32);
             if r > 0 {
-                f.off += r as u32;
+                off.store(o + r as u32, Ordering::Relaxed);
             }
-            iunlock(f.ip);
             r
-        },
-        _ => kpanic(c"fileread"),
+        }
     }
 }
 
 // Write to file f.
 // addr is a user virtual address.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn filewrite(f: *mut File, addr: usize, n: c_int) -> c_int {
-    let f = unsafe { &mut *f };
-    if f.writable == 0 || n < 0 {
+pub fn filewrite(f: &File, addr: UserAddr, n: c_int) -> c_int {
+    if !f.writable || n < 0 {
         return -1;
     }
 
-    match f.ty {
-        FD_PIPE => unsafe { pipewrite(f.pipe as *mut crate::pipe::Pipe, addr, n) },
-        FD_DEVICE => match f.dev().and_then(|d| d.write) {
-            Some(write) => unsafe { write(1, addr, n) },
+    match &f.kind {
+        Kind::Pipe(end) => end.write(addr, n),
+        Kind::Device { major, .. } => match devsw(*major).and_then(|d| d.write) {
+            Some(write) => write(addr, n),
             None => -1,
         },
-        FD_INODE => {
+        Kind::Inode { ip, off } => {
             // write a few blocks at a time to avoid exceeding
             // the maximum log transaction size, including
             // i-node, indirect block, allocation blocks,
@@ -254,15 +244,14 @@ pub unsafe extern "C" fn filewrite(f: *mut File, addr: usize, n: c_int) -> c_int
                 let n1 = (n - i).min(max);
 
                 begin_op();
-                let r = unsafe {
-                    ilock(f.ip);
-                    let r = writei(f.ip, 1, addr + i as usize, f.off, n1 as u32);
-                    if r > 0 {
-                        f.off += r as u32;
-                    }
-                    iunlock(f.ip);
-                    r
-                };
+                // As in fileread, update off under the inode lock.
+                let mut g = ip.lock();
+                let o = off.load(Ordering::Relaxed);
+                let r = g.write_user(addr + i as usize, o, n1 as u32);
+                if r > 0 {
+                    off.store(o + r as u32, Ordering::Relaxed);
+                }
+                drop(g);
                 end_op();
 
                 if r != n1 {
@@ -273,6 +262,5 @@ pub unsafe extern "C" fn filewrite(f: *mut File, addr: usize, n: c_int) -> c_int
             }
             if i == n { n } else { -1 }
         }
-        _ => kpanic(c"filewrite"),
     }
 }

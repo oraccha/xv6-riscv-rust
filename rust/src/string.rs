@@ -6,11 +6,8 @@
 //! lib.rs) to stop LLVM from turning these loops back into calls to
 //! themselves.
 //!
-//! Length arguments: defs.h declares them as `uint`. The mem* functions
-//! take `usize` here because Rust's core library calls them with a
-//! 64-bit size_t. On RV64 a C `uint` argument arrives sign-extended in a
-//! 64-bit register, which is the same value for every length below 2^31,
-//! and xv6 never passes anything near that.
+//! The mem* functions take `usize` lengths because that is how the
+//! compiler-generated calls pass them.
 
 use core::ffi::{c_char, c_int, c_void};
 
@@ -81,8 +78,7 @@ pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) 
     unsafe { memmove(dst, src, n) }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strncmp(p: *const c_char, q: *const c_char, n: u32) -> c_int {
+pub unsafe fn strncmp(p: *const c_char, q: *const c_char, n: u32) -> c_int {
     let (mut p, mut q, mut n) = (p as *const u8, q as *const u8, n);
     unsafe {
         while n > 0 && *p != 0 && *p == *q {
@@ -97,8 +93,7 @@ pub unsafe extern "C" fn strncmp(p: *const c_char, q: *const c_char, n: u32) -> 
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strncpy(s: *mut c_char, t: *const c_char, n: c_int) -> *mut c_char {
+pub unsafe fn strncpy(s: *mut c_char, t: *const c_char, n: c_int) -> *mut c_char {
     let os = s;
     let (mut s, mut t, mut n) = (s, t, n);
     unsafe {
@@ -127,40 +122,7 @@ pub unsafe extern "C" fn strncpy(s: *mut c_char, t: *const c_char, n: c_int) -> 
     os
 }
 
-// Like strncpy but guaranteed to NUL-terminate.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn safestrcpy(s: *mut c_char, t: *const c_char, n: c_int) -> *mut c_char {
-    let os = s;
-    if n <= 0 {
-        return os;
-    }
-    let (mut s, mut t, mut n) = (s, t, n);
-    unsafe {
-        // while (--n > 0 && (*s++ = *t++) != 0) ;
-        loop {
-            n -= 1;
-            if n <= 0 {
-                break;
-            }
-            let ch = *t;
-            *s = ch;
-            s = s.add(1);
-            t = t.add(1);
-            if ch == 0 {
-                break;
-            }
-        }
-        *s = 0;
-    }
-    os
-}
-
-// defs.h returns int; Rust's runtime expects size_t. On RV64 the int is
-// sign-extended into a 64-bit register, the same value for any string
-// shorter than 2^31 bytes, so the two are compatible in practice.
-#[allow(suspicious_runtime_symbol_definitions)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strlen(s: *const c_char) -> c_int {
+pub unsafe fn strlen(s: *const c_char) -> c_int {
     let mut n = 0;
     unsafe {
         while *s.add(n as usize) != 0 {

@@ -1,19 +1,17 @@
 //! Pipes.
 //!
-//! Rust port of kernel/pipe.c. Only this file looks inside a pipe (the
-//! rest of the kernel holds an opaque `struct pipe *`), so the pipe is a
-//! Rust type: its state lives in a `SpinLock<PipeState>` placed in a
-//! kalloc()ed page.
+//! Rust port of kernel/pipe.c. A pipe's state lives in a
+//! `SpinLock<PipeState>` placed in a kalloc()ed page. The rest of the
+//! kernel holds its two ends as `PipeEnd`s, which close it when dropped.
 
-use core::ffi::{c_char, c_int, c_void};
-use core::ptr;
+use core::ffi::{c_int, c_void};
+use core::ptr::{self, NonNull};
 
 use crate::ffi;
-use crate::file::{FD_PIPE, File, fileclose, filealloc};
 use crate::kalloc::{kalloc, kfree};
 use crate::param::PGSIZE;
 use crate::spinlock::SpinLock;
-use crate::vm::{copyin, copyout};
+use crate::vm::UserAddr;
 
 const PIPESIZE: usize = 512;
 
@@ -50,26 +48,25 @@ pub struct Pipe {
 
 const _: () = assert!(core::mem::size_of::<Pipe>() <= PGSIZE);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pipealloc(f0: *mut *mut File, f1: *mut *mut File) -> c_int {
+/// One end of a pipe, which is closed when it is dropped (pipeclose).
+/// The pipe's page is freed when both ends are closed.
+pub struct PipeEnd {
+    pi: NonNull<Pipe>,
+    writable: bool,
+}
+
+// The pipe's state is behind its spin lock, and the page stays
+// allocated while either end exists.
+unsafe impl Send for PipeEnd {}
+unsafe impl Sync for PipeEnd {}
+
+/// Make a pipe, returning its read end and its write end.
+pub fn pipealloc() -> Option<(PipeEnd, PipeEnd)> {
+    let pi = kalloc()?.cast::<Pipe>();
+    // pi is a fresh page, big enough for a Pipe (checked above).
     unsafe {
-        *f0 = filealloc();
-        *f1 = if (*f0).is_null() { ptr::null_mut() } else { filealloc() };
-        let pi = if (*f1).is_null() { ptr::null_mut() } else { kalloc() as *mut Pipe };
-
-        if pi.is_null() {
-            // bad: undo whatever was allocated.
-            if !(*f0).is_null() {
-                fileclose(*f0);
-            }
-            if !(*f1).is_null() {
-                fileclose(*f1);
-            }
-            return -1;
-        }
-
         ptr::write(
-            pi,
+            pi.as_ptr(),
             Pipe {
                 state: SpinLock::new(
                     c"pipe",
@@ -82,112 +79,111 @@ pub unsafe extern "C" fn pipealloc(f0: *mut *mut File, f1: *mut *mut File) -> c_
                     },
                 ),
             },
-        );
-
-        for (f, readable) in [(*f0, true), (*f1, false)] {
-            (*f).ty = FD_PIPE;
-            (*f).readable = readable as c_char;
-            (*f).writable = !readable as c_char;
-            (*f).pipe = pi as *mut c_void;
-        }
-    }
-    0
+        )
+    };
+    Some((PipeEnd { pi, writable: false }, PipeEnd { pi, writable: true }))
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pipeclose(pi: *mut Pipe, writable: c_int) {
-    let free = {
-        let mut st = unsafe { (*pi).state.lock() };
-        if writable != 0 {
-            st.writeopen = false;
-            unsafe { ffi::wakeup(st.read_chan()) };
-        } else {
-            st.readopen = false;
-            unsafe { ffi::wakeup(st.write_chan()) };
-        }
-        !st.readopen && !st.writeopen
-    }; // lock released here, before the page can be freed.
-
-    if free {
-        kfree(pi as *mut c_void);
+impl PipeEnd {
+    fn pipe(&self) -> &Pipe {
+        // The page is freed only when both ends have been dropped.
+        unsafe { self.pi.as_ref() }
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pipewrite(pi: *mut Pipe, addr: usize, n: c_int) -> c_int {
-    let pi = unsafe { &*pi };
-    let pr = unsafe { ffi::myproc() };
-    let mut i: c_int = 0;
+impl Drop for PipeEnd {
+    fn drop(&mut self) {
+        let free = {
+            let mut st = self.pipe().state.lock();
+            if self.writable {
+                st.writeopen = false;
+                ffi::wakeup(st.read_chan());
+            } else {
+                st.readopen = false;
+                ffi::wakeup(st.write_chan());
+            }
+            !st.readopen && !st.writeopen
+        }; // lock released here, before the page can be freed.
 
-    let mut st = pi.state.lock();
-    while i < n {
-        if !st.readopen || unsafe { ffi::killed(pr) } != 0 {
-            return -1;
+        if free {
+            // Both ends are gone, so nothing uses the page.
+            unsafe { kfree(self.pi.cast()) };
         }
-        if st.is_full() {
-            //DOC: pipewrite-full
-            unsafe {
+    }
+}
+
+impl PipeEnd {
+    pub fn write(&self, addr: UserAddr, n: c_int) -> c_int {
+        let pi = self.pipe();
+        let pr = ffi::current();
+        let mut i: c_int = 0;
+
+        let mut st = pi.state.lock();
+        while i < n {
+            if !st.readopen || pr.killed() {
+                return -1;
+            }
+            if st.is_full() {
+                //DOC: pipewrite-full
                 ffi::wakeup(st.read_chan());
                 ffi::sleep_prepare(st.write_chan());
+                drop(st);
+                ffi::sleep();
+                st = pi.state.lock();
+            } else {
+                let mut ch = [0u8];
+                let r = pr.data().copyin(&mut ch, addr + i as usize);
+                let ch = ch[0];
+                if r == -1 {
+                    if i == 0 {
+                        i = -1;
+                    }
+                    break;
+                }
+                let w = st.nwrite as usize % PIPESIZE;
+                st.data[w] = ch;
+                st.nwrite = st.nwrite.wrapping_add(1);
+                i += 1;
             }
+        }
+        ffi::wakeup(st.read_chan());
+        i
+    }
+
+    pub fn read(&self, addr: UserAddr, n: c_int) -> c_int {
+        let pi = self.pipe();
+        let pr = ffi::current();
+
+        let mut st = pi.state.lock();
+        while n > 0 && st.is_empty() && st.writeopen {
+            //DOC: pipe-empty
+            if pr.killed() {
+                return -1;
+            }
+            ffi::sleep_prepare(st.read_chan()); //DOC: piperead-sleep
             drop(st);
-            unsafe { ffi::sleep() };
+            ffi::sleep();
             st = pi.state.lock();
-        } else {
-            let mut ch: u8 = 0;
-            let r = unsafe {
-                copyin((*pr).pagetable, (*pr).sz, &raw mut ch as *mut c_char, addr + i as usize, 1)
-            };
+        }
+
+        let mut i: c_int = 0;
+        while i < n {
+            //DOC: piperead-copy
+            if st.is_empty() {
+                break;
+            }
+            let ch = st.data[st.nread as usize % PIPESIZE];
+            let r = pr.data().copyout(addr + i as usize, &[ch]);
             if r == -1 {
                 if i == 0 {
                     i = -1;
                 }
                 break;
             }
-            let w = st.nwrite as usize % PIPESIZE;
-            st.data[w] = ch;
-            st.nwrite = st.nwrite.wrapping_add(1);
+            st.nread = st.nread.wrapping_add(1);
             i += 1;
         }
+        ffi::wakeup(st.write_chan()); //DOC: piperead-wakeup
+        i
     }
-    unsafe { ffi::wakeup(st.read_chan()) };
-    i
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn piperead(pi: *mut Pipe, addr: usize, n: c_int) -> c_int {
-    let pi = unsafe { &*pi };
-    let pr = unsafe { ffi::myproc() };
-
-    let mut st = pi.state.lock();
-    while n > 0 && st.is_empty() && st.writeopen {
-        //DOC: pipe-empty
-        if unsafe { ffi::killed(pr) } != 0 {
-            return -1;
-        }
-        unsafe { ffi::sleep_prepare(st.read_chan()) }; //DOC: piperead-sleep
-        drop(st);
-        unsafe { ffi::sleep() };
-        st = pi.state.lock();
-    }
-
-    let mut i: c_int = 0;
-    while i < n {
-        //DOC: piperead-copy
-        if st.is_empty() {
-            break;
-        }
-        let ch = st.data[st.nread as usize % PIPESIZE];
-        let r = unsafe { copyout((*pr).pagetable, (*pr).sz, addr + i as usize, &raw const ch as *const c_char, 1) };
-        if r == -1 {
-            if i == 0 {
-                i = -1;
-            }
-            break;
-        }
-        st.nread = st.nread.wrapping_add(1);
-        i += 1;
-    }
-    unsafe { ffi::wakeup(st.write_chan()) }; //DOC: piperead-wakeup
-    i
 }

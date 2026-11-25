@@ -28,9 +28,8 @@
 
 use core::ffi::{c_int, c_void};
 use core::mem;
-use core::ptr;
 
-use crate::bio::{BSIZE, Buf, bpin, bread, brelse, bunpin, bwrite};
+use crate::bio::{BSIZE, BufGuard, Pod};
 use crate::ffi::{self, Superblock, kpanic};
 use crate::spinlock::SpinLock;
 
@@ -48,6 +47,9 @@ struct LogHeader {
 
 // The header must fit in one block (checked at run time in the C version).
 const _: () = assert!(mem::size_of::<LogHeader>() < BSIZE);
+
+// Plain data: c_ints only, so no padding.
+unsafe impl Pod for LogHeader {}
 
 impl LogHeader {
     const EMPTY: LogHeader = LogHeader {
@@ -100,8 +102,8 @@ struct Disk {
 }
 
 impl Disk {
-    fn log_block(self, tail: usize) -> *mut Buf {
-        bread(self.dev, self.start + tail as u32 + 1)
+    fn log_block(self, tail: usize) -> BufGuard {
+        BufGuard::read(self.dev, self.start + tail as u32 + 1)
     }
 
     // Copy committed blocks from log to their home location
@@ -111,29 +113,22 @@ impl Disk {
                 printk!("recovering tail {} dst {}\n", tail, blockno);
             }
             let lbuf = self.log_block(tail); // read log block
-            let dbuf = bread(self.dev, blockno as u32); // read dst
-            unsafe {
-                ptr::copy(&raw const (*lbuf).data, &raw mut (*dbuf).data, 1); // copy block to dst
-                bwrite(dbuf); // write dst to disk
-                if !recovering {
-                    bunpin(dbuf);
-                }
-                brelse(lbuf);
-                brelse(dbuf);
+            let mut dbuf = BufGuard::read(self.dev, blockno as u32); // read dst
+            dbuf.data = lbuf.data; // copy block to dst
+            dbuf.write(); // write dst to disk
+            if !recovering {
+                dbuf.unpin();
             }
         }
     }
 
     // Read the log header from disk into the in-memory log header
     fn read_head(self) -> LogHeader {
-        let buf = bread(self.dev, self.start);
+        let buf = BufGuard::read(self.dev, self.start);
+        let disk: &LogHeader = buf.view();
         let mut lh = LogHeader::EMPTY;
-        unsafe {
-            let disk = &*((&raw const (*buf).data) as *const LogHeader);
-            lh.n = disk.n;
-            lh.block[..disk.n as usize].copy_from_slice(disk.blocks());
-            brelse(buf);
-        }
+        lh.n = disk.n;
+        lh.block[..disk.n as usize].copy_from_slice(disk.blocks());
         lh
     }
 
@@ -141,27 +136,20 @@ impl Disk {
     // This is the true point at which the
     // current transaction commits.
     fn write_head(self, lh: &LogHeader) {
-        let buf = bread(self.dev, self.start);
-        unsafe {
-            let hb = &mut *((&raw mut (*buf).data) as *mut LogHeader);
-            hb.n = lh.n;
-            hb.block[..lh.n as usize].copy_from_slice(lh.blocks());
-            bwrite(buf);
-            brelse(buf);
-        }
+        let mut buf = BufGuard::read(self.dev, self.start);
+        let hb: &mut LogHeader = buf.view_mut();
+        hb.n = lh.n;
+        hb.block[..lh.n as usize].copy_from_slice(lh.blocks());
+        buf.write();
     }
 
     // Copy modified blocks from cache to log.
     fn write_log(self, lh: &LogHeader) {
         for (tail, &blockno) in lh.blocks().iter().enumerate() {
-            let to = self.log_block(tail); // log block
-            let from = bread(self.dev, blockno as u32); // cache block
-            unsafe {
-                ptr::copy(&raw const (*from).data, &raw mut (*to).data, 1);
-                bwrite(to); // write the log
-                brelse(from);
-                brelse(to);
-            }
+            let mut to = self.log_block(tail); // log block
+            let from = BufGuard::read(self.dev, blockno as u32); // cache block
+            to.data = from.data;
+            to.write(); // write the log
         }
     }
 
@@ -181,11 +169,10 @@ impl Disk {
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn initlog(dev: c_int, sb: *mut Superblock) {
+pub fn initlog(dev: c_int, sb: &Superblock) {
     let disk = Disk {
         dev: dev as u32,
-        start: unsafe { (*sb).logstart },
+        start: sb.logstart,
     };
     {
         let mut log = LOG.lock();
@@ -197,17 +184,16 @@ pub unsafe extern "C" fn initlog(dev: c_int, sb: *mut Superblock) {
 }
 
 // called at the start of each FS system call.
-#[unsafe(no_mangle)]
-pub extern "C" fn begin_op() {
+pub fn begin_op() {
     let mut log = LOG.lock();
     loop {
         // Wait while a commit is running, or if this op might exhaust
         // log space; wait for commit.
         let reserved = log.lh.n as usize + (log.outstanding as usize + 1) * MAXOPBLOCKS;
         if log.committing || reserved > LOGBLOCKS {
-            unsafe { ffi::sleep_prepare(log_chan()) };
+            ffi::sleep_prepare(log_chan());
             drop(log);
-            unsafe { ffi::sleep() };
+            ffi::sleep();
             log = LOG.lock();
         } else {
             log.outstanding += 1;
@@ -218,8 +204,7 @@ pub extern "C" fn begin_op() {
 
 // called at the end of each FS system call.
 // commits if this was the last outstanding operation.
-#[unsafe(no_mangle)]
-pub extern "C" fn end_op() {
+pub fn end_op() {
     let to_commit = {
         let mut log = LOG.lock();
         log.outstanding -= 1;
@@ -238,7 +223,7 @@ pub extern "C" fn end_op() {
             // begin_op() may be waiting for log space,
             // and decrementing log.outstanding has decreased
             // the amount of reserved space.
-            unsafe { ffi::wakeup(log_chan()) };
+            ffi::wakeup(log_chan());
             None
         }
     };
@@ -250,7 +235,7 @@ pub extern "C" fn end_op() {
         let mut log = LOG.lock();
         log.committing = false;
         log.ncommit += 1;
-        unsafe { ffi::wakeup(log_chan()) };
+        ffi::wakeup(log_chan());
     }
 }
 
@@ -263,8 +248,7 @@ pub extern "C" fn end_op() {
 //   modify bp->data[]
 //   log_write(bp)
 //   brelse(bp)
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn log_write(b: *mut Buf) {
+pub fn log_write(b: &BufGuard) {
     let mut log = LOG.lock();
     if log.lh.n as usize >= LOGBLOCKS {
         kpanic(c"too big a transaction");
@@ -273,27 +257,26 @@ pub unsafe extern "C" fn log_write(b: *mut Buf) {
         kpanic(c"log_write outside of trans");
     }
 
-    let blockno = unsafe { (*b).blockno } as c_int;
+    let blockno = b.blockno() as c_int;
     let n = log.lh.n as usize;
     // log absorption: a block already in this transaction keeps its slot.
     let i = log.lh.blocks().iter().position(|&x| x == blockno).unwrap_or(n);
     log.lh.block[i] = blockno;
     if i == n {
         // Add new block to log
-        unsafe { bpin(b) };
+        b.pin();
         log.lh.n += 1;
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn sys_sync() -> u64 {
+pub fn sys_sync() -> u64 {
     let mut log = LOG.lock();
     if log.committing || log.outstanding > 0 {
         let n = log.ncommit + 1;
         while log.ncommit < n {
-            unsafe { ffi::sleep_prepare(log_chan()) };
+            ffi::sleep_prepare(log_chan());
             drop(log);
-            unsafe { ffi::sleep() };
+            ffi::sleep();
             log = LOG.lock();
         }
     }

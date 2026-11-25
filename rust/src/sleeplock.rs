@@ -1,108 +1,95 @@
 //! Sleeping locks: long-term locks for processes.
 //!
-//! Rust port of kernel/sleeplock.c. `struct sleeplock` is embedded in C
-//! structs (inode, buf), so it keeps the C layout and the defs.h
-//! functions take raw pointers.
+//! Rust port of kernel/sleeplock.c. `SleepLock<T>` owns the data it
+//! protects, like `SpinLock<T>`.
 
-use core::ffi::{c_char, c_int, c_void};
-use core::ptr;
+use core::cell::UnsafeCell;
+use core::ffi::{CStr, c_int, c_void};
+use core::ops::{Deref, DerefMut};
 
 use crate::ffi;
-use crate::spinlock::{Spinlock, acquire, initlock, release};
+use crate::spinlock::SpinLock;
 
-/// struct sleeplock (kernel/sleeplock.h)
-#[repr(C)]
-pub struct Sleeplock {
-    pub locked: u32,  // Is the lock held?
-    pub lk: Spinlock, // spinlock protecting this sleep lock
-
-    // For debugging:
-    pub name: *const c_char, // Name of lock.
-    pub pid: c_int,          // Process holding lock
+/// A sleeping lock that owns the data it protects. Waiters sleep
+/// instead of spinning, so it may be held across disk I/O, and only
+/// by a process.
+pub struct SleepLock<T> {
+    state: SpinLock<SleepState>, // protects locked and pid
+    data: UnsafeCell<T>,
 }
 
-impl Sleeplock {
-    /// An all-zero lock, for statics that are set up with
-    /// initsleeplock() at boot (keeps them in .bss).
-    pub const fn zeroed() -> Self {
-        Sleeplock {
-            locked: 0,
-            lk: Spinlock::zeroed(),
-            name: ptr::null(),
-            pid: 0,
+struct SleepState {
+    locked: bool, // Is the lock held?
+    pid: c_int,   // Process holding lock (for debugging)
+}
+
+// The lock serializes all access to `data` across processes.
+unsafe impl<T: Send> Sync for SleepLock<T> {}
+
+impl<T> SleepLock<T> {
+    pub const fn new(name: &'static CStr, data: T) -> Self {
+        SleepLock {
+            state: SpinLock::new(name, SleepState { locked: false, pid: 0 }),
+            data: UnsafeCell::new(data),
         }
     }
-}
 
-const _: () = {
-    use core::mem::{offset_of, size_of};
-    assert!(size_of::<Sleeplock>() == 48);
-    assert!(offset_of!(Sleeplock, lk) == 8);
-    assert!(offset_of!(Sleeplock, name) == 32);
-    assert!(offset_of!(Sleeplock, pid) == 40);
-};
+    // Waiters sleep on the lock's address.
+    fn chan(&self) -> *mut c_void {
+        self as *const Self as *mut c_void
+    }
 
-/// Holds `lk->lk` and releases it when dropped.
-struct Held(*mut Spinlock);
+    pub fn lock(&self) -> SleepLockGuard<'_, T> {
+        let mut st = self.state.lock();
+        while st.locked {
+            ffi::sleep_prepare(self.chan());
+            drop(st);
+            ffi::sleep();
+            st = self.state.lock();
+        }
+        st.locked = true;
+        st.pid = mypid();
+        SleepLockGuard { lock: self }
+    }
 
-impl Held {
-    unsafe fn new(lk: *mut Sleeplock) -> Held {
-        let spin = unsafe { &raw mut (*lk).lk };
-        unsafe { acquire(spin) };
-        Held(spin)
+    /// Read the data if no one holds the lock, without taking it (so
+    /// there is no wakeup() on the way out). The state spinlock is held
+    /// meanwhile, so no one can take the lock during f.
+    pub fn peek<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let st = self.state.lock();
+        if st.locked {
+            return None;
+        }
+        Some(f(unsafe { &*self.data.get() }))
     }
 }
 
-impl Drop for Held {
+pub struct SleepLockGuard<'a, T> {
+    lock: &'a SleepLock<T>,
+}
+
+impl<T> Deref for SleepLockGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for SleepLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for SleepLockGuard<'_, T> {
     fn drop(&mut self) {
-        unsafe { release(self.0) };
+        let mut st = self.lock.state.lock();
+        st.locked = false;
+        st.pid = 0;
+        ffi::wakeup(self.lock.chan());
     }
 }
 
 fn mypid() -> c_int {
-    unsafe { (*ffi::myproc()).pid }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn initsleeplock(lk: *mut Sleeplock, name: *const c_char) {
-    unsafe {
-        initlock(&raw mut (*lk).lk, c"sleep lock".as_ptr());
-        (*lk).name = name;
-        (*lk).locked = 0;
-        (*lk).pid = 0;
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn acquiresleep(lk: *mut Sleeplock) {
-    unsafe {
-        let mut held = Held::new(lk);
-        while ptr::read_volatile(&raw const (*lk).locked) != 0 {
-            ffi::sleep_prepare(lk as *mut c_void);
-            drop(held);
-            ffi::sleep();
-            held = Held::new(lk);
-        }
-        (*lk).locked = 1;
-        (*lk).pid = mypid();
-        drop(held);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn releasesleep(lk: *mut Sleeplock) {
-    unsafe {
-        let _held = Held::new(lk);
-        (*lk).locked = 0;
-        (*lk).pid = 0;
-        ffi::wakeup(lk as *mut c_void);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn holdingsleep(lk: *mut Sleeplock) -> c_int {
-    unsafe {
-        let _held = Held::new(lk);
-        ((*lk).locked != 0 && (*lk).pid == mypid()) as c_int
-    }
+    ffi::current().pid()
 }

@@ -27,3 +27,7 @@ pub const PHYSTOP: usize = KERNBASE + 128 * 1024 * 1024;
 // map the trampoline page to the highest address,
 // in both user and kernel space.
 pub const TRAMPOLINE: usize = MAXVA - PGSIZE;
+
+// User memory layout (memlayout.h): the trapframe page is just below
+// the trampoline page.
+pub const TRAPFRAME: usize = TRAMPOLINE - PGSIZE;

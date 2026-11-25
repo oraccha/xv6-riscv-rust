@@ -9,13 +9,13 @@
 //! and status bytes) is accessed with volatile operations and ordered
 //! with io_fence(), since the device works on it outside Rust's view.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr::{self, read_volatile, write_volatile};
 
-use crate::bio::{BSIZE, Buf};
+use crate::bio::BSIZE;
 use crate::ffi::{self, kpanic};
-use crate::kalloc::kalloc;
+use crate::kalloc::kalloc_zeroed;
 use crate::param::{PGSIZE, VIRTIO0};
 use crate::riscv::io_fence;
 use crate::spinlock::SpinLock;
@@ -133,9 +133,12 @@ fn write_reg(r: usize, v: u32) {
 
 /// track info about in-flight operations,
 /// for use when completion interrupt arrives.
+/// (The C version records the struct buf and waits for the interrupt
+/// handler to clear b->disk; here the request's own `done` flag plays
+/// that part.)
 #[derive(Clone, Copy)]
 struct Info {
-    b: *mut Buf,
+    done: bool, // set by virtio_disk_intr() when the device has finished
     status: u8, // written by the device
 }
 
@@ -182,10 +185,7 @@ static DISK: SpinLock<Disk> = SpinLock::new(
         used: ptr::null_mut(),
         free: [false; NUM],
         used_idx: 0,
-        info: [Info {
-            b: ptr::null_mut(),
-            status: 0,
-        }; NUM],
+        info: [Info { done: false, status: 0 }; NUM],
         ops: [const {
             VirtioBlkReq {
                 ty: 0,
@@ -204,6 +204,11 @@ impl Disk {
     // Processes waiting for a free descriptor sleep on &free[0].
     fn free_chan(&self) -> *mut c_void {
         &raw const self.free as *mut c_void
+    }
+
+    // A process waiting for request id to finish sleeps on &info[id].
+    fn done_chan(&self, id: usize) -> *mut c_void {
+        &raw const self.info[id] as *mut c_void
     }
 
     // find a free descriptor, mark it non-free, return its index.
@@ -228,7 +233,7 @@ impl Disk {
             next: 0,
         };
         self.free[i] = true;
-        unsafe { ffi::wakeup(self.free_chan()) };
+        ffi::wakeup(self.free_chan());
     }
 
     // free a chain of descriptors.
@@ -267,16 +272,11 @@ impl Disk {
 
 /// kalloc() a zeroed page for a virtqueue structure.
 fn queue_page<T>() -> *mut T {
-    let p = kalloc() as *mut u8;
-    if p.is_null() {
-        kpanic(c"virtio disk kalloc");
-    }
-    unsafe { ptr::write_bytes(p, 0, PGSIZE) };
-    p as *mut T
+    let Some(p) = kalloc_zeroed() else { kpanic(c"virtio disk kalloc") };
+    p.cast::<T>().as_ptr()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn virtio_disk_init() {
+pub fn virtio_disk_init() {
     let mut status: u32 = 0;
 
     if read_reg(VIRTIO_MMIO_MAGIC_VALUE) != 0x7472_6976
@@ -374,9 +374,11 @@ pub extern "C" fn virtio_disk_init() {
     // plic.c and trap.c arrange for interrupts from VIRTIO0_IRQ.
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtio_disk_rw(b: *mut Buf, write: c_int) {
-    let sector = unsafe { (*b).blockno } as u64 * (BSIZE / 512) as u64;
+/// Read or write block blockno to or from data, and wait for the disk to
+/// finish. data is borrowed exclusively for the whole transfer, so the
+/// device's DMA cannot race with other uses of it.
+pub fn virtio_disk_rw(blockno: u32, data: &mut [u8; BSIZE], write: bool) {
+    let sector = blockno as u64 * (BSIZE / 512) as u64;
 
     let mut disk = DISK.lock();
 
@@ -389,9 +391,9 @@ pub unsafe extern "C" fn virtio_disk_rw(b: *mut Buf, write: c_int) {
         if let Some(idx) = disk.alloc3_desc() {
             break idx;
         }
-        unsafe { ffi::sleep_prepare(disk.free_chan()) };
+        ffi::sleep_prepare(disk.free_chan());
         drop(disk);
-        unsafe { ffi::sleep() };
+        ffi::sleep();
         disk = DISK.lock();
     };
 
@@ -399,7 +401,7 @@ pub unsafe extern "C" fn virtio_disk_rw(b: *mut Buf, write: c_int) {
     // qemu's virtio-blk.c reads them.
 
     disk.ops[idx[0]] = VirtioBlkReq {
-        ty: if write != 0 { VIRTIO_BLK_T_OUT } else { VIRTIO_BLK_T_IN }, // write/read the disk
+        ty: if write { VIRTIO_BLK_T_OUT } else { VIRTIO_BLK_T_IN }, // write/read the disk
         reserved: 0,
         sector,
     };
@@ -413,10 +415,10 @@ pub unsafe extern "C" fn virtio_disk_rw(b: *mut Buf, write: c_int) {
     };
 
     *disk.desc(idx[1]) = VirtqDesc {
-        addr: unsafe { &raw const (*b).data } as u64,
+        addr: data.as_mut_ptr() as u64,
         len: BSIZE as u32,
         // device reads b->data for a write, writes it for a read
-        flags: if write != 0 { 0 } else { VRING_DESC_F_WRITE } | VRING_DESC_F_NEXT,
+        flags: if write { 0 } else { VRING_DESC_F_WRITE } | VRING_DESC_F_NEXT,
         next: idx[2] as u16,
     };
 
@@ -429,9 +431,8 @@ pub unsafe extern "C" fn virtio_disk_rw(b: *mut Buf, write: c_int) {
         next: 0,
     };
 
-    // record struct buf for virtio_disk_intr().
-    unsafe { write_volatile(&raw mut (*b).disk, 1) };
-    disk.info[idx[0]].b = b;
+    // virtio_disk_intr() sets done when the device has finished.
+    disk.info[idx[0]].done = false;
 
     // tell the device the first index in our chain of descriptors.
     unsafe {
@@ -451,19 +452,17 @@ pub unsafe extern "C" fn virtio_disk_rw(b: *mut Buf, write: c_int) {
     write_reg(VIRTIO_MMIO_QUEUE_NOTIFY, 0); // value is queue number
 
     // Wait for virtio_disk_intr() to say request has finished.
-    while unsafe { read_volatile(&raw const (*b).disk) } == 1 {
-        unsafe { ffi::sleep_prepare(b as *mut c_void) };
+    while !disk.info[idx[0]].done {
+        ffi::sleep_prepare(disk.done_chan(idx[0]));
         drop(disk);
-        unsafe { ffi::sleep() };
+        ffi::sleep();
         disk = DISK.lock();
     }
 
-    disk.info[idx[0]].b = ptr::null_mut();
     disk.free_chain(idx[0]);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn virtio_disk_intr() {
+pub fn virtio_disk_intr() {
     let mut disk = DISK.lock();
 
     // the device won't raise another interrupt until we tell it
@@ -489,11 +488,8 @@ pub extern "C" fn virtio_disk_intr() {
             kpanic(c"virtio_disk_intr status");
         }
 
-        let b = disk.info[id].b;
-        unsafe {
-            write_volatile(&raw mut (*b).disk, 0); // disk is done with buf
-            ffi::wakeup(b as *mut c_void);
-        }
+        disk.info[id].done = true; // disk is done with the request
+        ffi::wakeup(disk.done_chan(id));
 
         disk.used_idx = disk.used_idx.wrapping_add(1);
     }
