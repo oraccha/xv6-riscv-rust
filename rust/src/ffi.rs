@@ -25,8 +25,8 @@ pub use crate::printk::kpanic;
 pub use crate::file::File;
 // Formerly in proc.c.
 pub use crate::proc::{
-    Cpu, NOFILE, Proc, cpuid, current, mycpu, myproc, proc_mapstacks, procdump, sleep,
-    sleep_prepare, wakeup,
+    Chan, Cpu, NOFILE, Proc, cpuid, current, mycpu, myproc, proc_mapstacks, procdump,
+    sleep_on, wakeup,
 };
 
 unsafe extern "C" {

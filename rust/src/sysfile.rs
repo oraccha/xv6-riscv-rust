@@ -3,25 +3,27 @@
 //! user code, and calls into file.rs and fs.rs.
 //!
 //! Rust port of kernel/sysfile.c. The C version's `goto bad` / `goto fail`
-//! cleanup paths become helper functions that return whether the
-//! operation succeeded, with the cleanup in the caller.
+//! cleanup paths become early returns (mostly `?`), with the cleanup
+//! done by dropping what was taken (inodes, files, the FS operation),
+//! or, where something must be undone, in the caller.
 
 use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_int, c_short};
 use core::mem::size_of;
 use core::sync::atomic::AtomicU32;
 
+use crate::error::{Error, Result, check};
 use crate::ffi::{self, kpanic};
 use crate::file::{File, FileRef, Kind, filealloc, fileread, filestat, filewrite};
 use crate::fs::{
-    DIRENT_SIZE, DIRSIZ, Dirent, IGuard, IRef, LockedInode, NLINK_MAX, Name, T_DEVICE, T_DIR, T_FILE, ialloc, name as name_of,
+    DIRSIZ, Dirent, IGuard, IRef, LockedInode, NLINK_MAX, Name, FileType, ialloc, name as name_of,
     namecmp, namei, nameiparent,
 };
 use crate::kalloc::PageBox;
-use crate::log::{begin_op, end_op};
+use crate::log::begin_op;
 use crate::pipe::pipealloc;
 use crate::proc::NOFILE;
-use crate::syscall::{ERR, arg_addr, arg_int, arg_str, fetchaddr, fetchstr};
+use crate::syscall::{Arg, arg, fetchaddr, fetchstr};
 use crate::vm::UserAddr;
 
 const MAXPATH: usize = 128; // maximum file path name (param.h)
@@ -40,24 +42,31 @@ fn ofile() -> &'static [Cell<Option<FileRef>>; NOFILE] {
     &ffi::current().data().ofile
 }
 
-/// Fetch the nth word-sized system call argument as a file descriptor
-/// of an open file.
-fn arg_fd(n: c_int) -> Option<usize> {
-    let fd = usize::try_from(arg_int(n)).ok().filter(|&fd| fd < NOFILE)?;
-    let f = ofile()[fd].take();
-    let open = f.is_some();
-    ofile()[fd].set(f);
-    open.then_some(fd)
+/// A file descriptor of an open file. (argfd's fd)
+struct Fd(usize);
+
+impl Arg for Fd {
+    fn from_raw(raw: u64) -> Result<Fd> {
+        let fd = usize::try_from(raw as c_int).ok().filter(|&fd| fd < NOFILE).ok_or(Error)?;
+        let f = ofile()[fd].take();
+        let open = f.is_some();
+        ofile()[fd].set(f);
+        check(open)?;
+        Ok(Fd(fd))
+    }
 }
 
-/// Fetch the nth word-sized system call argument as a file descriptor
-/// and return a new reference to its file.
-fn argfd(n: c_int) -> Option<FileRef> {
-    let of = &ofile()[arg_fd(n)?];
-    let f = of.take();
-    let r = f.clone();
-    of.set(f);
-    r
+/// The open file that a descriptor names: a new reference to it.
+/// (argfd's f)
+impl Arg for FileRef {
+    fn from_raw(raw: u64) -> Result<FileRef> {
+        let Fd(fd) = Fd::from_raw(raw)?;
+        let of = &ofile()[fd];
+        let f = of.take();
+        let r = f.clone();
+        of.set(f);
+        r.ok_or(Error)
+    }
 }
 
 /// A free file descriptor.
@@ -73,140 +82,120 @@ fn free_fd() -> Option<usize> {
 /// Allocate a file descriptor for the given file.
 /// Takes over file reference from caller; it is dropped if there is no
 /// free descriptor.
-fn fdalloc(f: FileRef) -> Option<usize> {
-    let fd = free_fd()?;
+fn fdalloc(f: FileRef) -> Result<usize> {
+    let fd = free_fd().ok_or(Error)?;
     ofile()[fd].set(Some(f));
-    Some(fd)
+    Ok(fd)
 }
 
-/// A path argument, copied into a MAXPATH buffer.
-fn arg_path(n: c_int) -> Option<[c_char; MAXPATH]> {
-    let mut path = [0; MAXPATH];
-    arg_str(n, &mut path)?;
-    Some(path)
+/// A path, a nul-terminated string copied into a MAXPATH buffer.
+type Path = [c_char; MAXPATH];
+
+/// (argstr)
+impl Arg for Path {
+    fn from_raw(raw: u64) -> Result<Path> {
+        let mut path = [0; MAXPATH];
+        fetchstr(UserAddr(raw as usize), &mut path)?;
+        Ok(path)
+    }
 }
 
-fn ret(r: c_int) -> u64 {
-    r as i64 as u64
+pub fn sys_dup() -> Result<u64> {
+    let f: FileRef = arg(0)?; // filedup
+    Ok(fdalloc(f)? as u64)
 }
 
-pub fn sys_dup() -> u64 {
-    let Some(f) = argfd(0) else { return ERR }; // filedup
-    let Some(fd) = fdalloc(f) else { return ERR };
-    fd as u64
+pub fn sys_read() -> Result<u64> {
+    let p: UserAddr = arg(1)?;
+    let n: usize = arg(2)?;
+    let f: FileRef = arg(0)?;
+    Ok(fileread(&f, p, n)? as u64)
 }
 
-pub fn sys_read() -> u64 {
-    let p = arg_addr(1);
-    let n = arg_int(2);
-    let Some(f) = argfd(0) else { return ERR };
-    ret(fileread(&f, p, n))
+pub fn sys_write() -> Result<u64> {
+    let p: UserAddr = arg(1)?;
+    let n: usize = arg(2)?;
+    let f: FileRef = arg(0)?;
+    Ok(filewrite(&f, p, n)? as u64)
 }
 
-pub fn sys_write() -> u64 {
-    let p = arg_addr(1);
-    let n = arg_int(2);
-    let Some(f) = argfd(0) else { return ERR };
-    ret(filewrite(&f, p, n))
-}
-
-pub fn sys_close() -> u64 {
-    let Some(fd) = arg_fd(0) else { return ERR };
+pub fn sys_close() -> Result<u64> {
+    let Fd(fd) = arg(0)?;
     drop(ofile()[fd].take()); // fileclose
-    0
+    Ok(0)
 }
 
-pub fn sys_fstat() -> u64 {
-    let st = arg_addr(1); // user pointer to struct stat
-    let Some(f) = argfd(0) else { return ERR };
-    ret(filestat(&f, st))
+pub fn sys_fstat() -> Result<u64> {
+    let st: UserAddr = arg(1)?; // user pointer to struct stat
+    let f: FileRef = arg(0)?;
+    filestat(&f, st)?;
+    Ok(0)
 }
 
-/// Enter ip (already counted in its nlink) as `new`. Returns false if
-/// the link could not be made; the caller then undoes the nlink++.
-fn link_into(new: &[c_char; MAXPATH], ip: &IRef) -> bool {
+/// Enter ip (already counted in its nlink) as `new`. If the link could
+/// not be made, the caller undoes the nlink++.
+fn link_into(new: &Path, ip: &IRef) -> Result<()> {
     let mut name = [0; DIRSIZ];
-    let Some(dp) = nameiparent(new, &mut name) else {
-        return false;
-    };
-    let mut dp = dp.into_locked();
+    let mut dp = nameiparent(new, &mut name).ok_or(Error)?.into_locked();
     // dp may have been unlinked while we resolved it; linking into an
     // orphaned directory leaks ip (itrunc discards the record without
     // dropping ip->nlink).  create() has the same guard.
-    dp.nlink != 0 && dp.dev() == ip.dev() && dp.dirlink(&name, ip.inum())
+    check(dp.nlink != 0 && dp.dev() == ip.dev() && dp.dirlink(&name, ip.inum()))
 }
 
 // Create the path new as a link to the same inode as old.
-pub fn sys_link() -> u64 {
-    let (Some(old), Some(new)) = (arg_path(0), arg_path(1)) else {
-        return ERR;
-    };
+pub fn sys_link() -> Result<u64> {
+    let old: Path = arg(0)?;
+    let new: Path = arg(1)?;
 
-    begin_op();
-    let r = (|| {
-        let ip = namei(&old)?;
+    let _op = begin_op();
+    let ip = namei(&old).ok_or(Error)?;
 
-        let mut g = ip.lock();
-        if g.ty == T_DIR || g.nlink >= NLINK_MAX {
-            return None;
-        }
-        g.nlink += 1;
-        g.update();
-        drop(g);
+    let mut g = ip.lock();
+    if g.ty == FileType::Dir || g.nlink >= NLINK_MAX {
+        return Err(Error);
+    }
+    g.nlink += 1;
+    g.update();
+    drop(g);
 
-        if link_into(&new, &ip) {
-            return Some(());
-        }
+    if link_into(&new, &ip).is_ok() {
+        return Ok(0);
+    }
 
-        // bad: undo the link count.
-        let mut g = ip.lock();
-        g.nlink -= 1;
-        g.update();
-        None
-    })();
-    end_op();
-    if r.is_some() { 0 } else { ERR }
+    // bad: undo the link count.
+    let mut g = ip.lock();
+    g.nlink -= 1;
+    g.update();
+    Err(Error)
 }
 
 // Is the directory dp empty except for "." and ".." ?
 fn isdirempty(dp: &mut LockedInode) -> bool {
-    let mut off = 2 * DIRENT_SIZE;
-    while off < dp.size {
-        let mut de = Dirent::EMPTY;
-        if !dp.read_pod(off, &mut de) {
-            kpanic(c"isdirempty: readi");
-        }
-        if de.inum != 0 {
-            return false;
-        }
-        off += DIRENT_SIZE;
-    }
-    true
+    dp.dirents(c"isdirempty: readi").skip(2).all(|(_, de)| de.inum == 0)
 }
 
 /// Remove the entry `name` from the locked directory dp.
-fn unlink_entry(mut dp: IGuard<IRef>, name: &Name) -> bool {
+fn unlink_entry(mut dp: IGuard<IRef>, name: &Name) -> Result<()> {
     // Cannot unlink "." or "..".
     if namecmp(name, &name_of(c".")) || namecmp(name, &name_of(c"..")) {
-        return false;
+        return Err(Error);
     }
 
-    let Some((ip, off)) = dp.dirlookup(name) else {
-        return false;
-    };
+    let (ip, off) = dp.dirlookup(name).ok_or(Error)?;
     let mut ip = ip.into_locked();
 
     if ip.nlink < 1 {
         kpanic(c"unlink: nlink < 1");
     }
-    if ip.ty == T_DIR && !isdirempty(&mut ip) {
-        return false;
+    if ip.ty == FileType::Dir && !isdirempty(&mut ip) {
+        return Err(Error);
     }
 
     if !dp.write_pod(off, &Dirent::EMPTY) {
         kpanic(c"unlink: writei");
     }
-    if ip.ty == T_DIR {
+    if ip.ty == FileType::Dir {
         dp.nlink -= 1;
         dp.update();
     }
@@ -214,119 +203,108 @@ fn unlink_entry(mut dp: IGuard<IRef>, name: &Name) -> bool {
 
     ip.nlink -= 1;
     ip.update();
-    true
+    Ok(())
 }
 
-pub fn sys_unlink() -> u64 {
-    let Some(path) = arg_path(0) else { return ERR };
+pub fn sys_unlink() -> Result<u64> {
+    let path: Path = arg(0)?;
     let mut name = [0; DIRSIZ];
 
-    begin_op();
-    let ok = match nameiparent(&path, &mut name) {
-        Some(dp) => unlink_entry(dp.into_locked(), &name),
-        None => false,
-    };
-    end_op();
-    if ok { 0 } else { ERR }
+    let _op = begin_op();
+    let dp = nameiparent(&path, &mut name).ok_or(Error)?;
+    unlink_entry(dp.into_locked(), &name)?;
+    Ok(0)
 }
 
 /// Fill in the new, locked inode ip (and its "." and ".." if it is a
-/// directory) and enter it as `name` in dp. Returns false on failure.
-fn link_new(dp: &mut LockedInode, ip: &mut LockedInode, name: &Name, ty: c_short) -> bool {
-    if ty == T_DIR {
+/// directory) and enter it as `name` in dp.
+fn link_new(dp: &mut LockedInode, ip: &mut LockedInode, name: &Name, ty: FileType) -> Result<()> {
+    if ty == FileType::Dir {
         // Create . and .. entries.
         // No ip->nlink++ for ".": avoid cyclic ref count.
         let inum = ip.inum();
-        if !ip.dirlink(&name_of(c"."), inum) || !ip.dirlink(&name_of(c".."), dp.inum()) {
-            return false;
-        }
+        check(ip.dirlink(&name_of(c"."), inum) && ip.dirlink(&name_of(c".."), dp.inum()))?;
     }
-    dp.dirlink(name, ip.inum())
+    check(dp.dirlink(name, ip.inum()))
 }
 
-/// Create (or for T_FILE, open if it exists) the inode for path,
+/// Create (or for FileType::File, open if it exists) the inode for path,
 /// returning it locked.
-fn create(path: &[c_char], ty: c_short, major: c_short, minor: c_short) -> Option<IGuard<IRef>> {
+fn create(path: &[c_char], ty: FileType, major: c_short, minor: c_short) -> Result<IGuard<IRef>> {
     let mut name = [0; DIRSIZ];
 
-    let mut dp = nameiparent(path, &mut name)?.into_locked();
+    let mut dp = nameiparent(path, &mut name).ok_or(Error)?.into_locked();
 
     // a new directory's ".." would push dp->nlink past its maximum
-    if dp.nlink == 0 || (ty == T_DIR && dp.nlink >= NLINK_MAX) {
-        return None;
+    if dp.nlink == 0 || (ty == FileType::Dir && dp.nlink >= NLINK_MAX) {
+        return Err(Error);
     }
 
     if let Some((ip, _)) = dp.dirlookup(&name) {
         drop(dp); // iunlockput
         let ip = ip.into_locked();
-        if ty == T_FILE && (ip.ty == T_FILE || ip.ty == T_DEVICE) {
-            return Some(ip);
+        if ty == FileType::File && (ip.ty == FileType::File || ip.ty == FileType::Device) {
+            return Ok(ip);
         }
-        return None;
+        return Err(Error);
     }
 
-    let mut ip = ialloc(dp.dev(), ty)?.into_locked();
+    let mut ip = ialloc(dp.dev(), ty).ok_or(Error)?.into_locked();
     ip.major = major;
     ip.minor = minor;
     ip.nlink = 1;
     ip.update();
 
-    if !link_new(&mut dp, &mut ip, &name, ty) {
+    if link_new(&mut dp, &mut ip, &name, ty).is_err() {
         // fail: something went wrong. de-allocate ip.
         ip.nlink = 0;
         ip.update();
-        return None; // iunlockput(ip) frees it, then iunlockput(dp)
+        return Err(Error); // iunlockput(ip) frees it, then iunlockput(dp)
     }
 
-    if ty == T_DIR {
+    if ty == FileType::Dir {
         // now that success is guaranteed:
         dp.nlink += 1; // for ".."
         dp.update();
     }
 
-    Some(ip)
+    Ok(ip)
 }
 
 /// Open the inode for `path` per omode, returning it locked.
-fn open_inode(path: &[c_char; MAXPATH], omode: c_int) -> Option<IGuard<IRef>> {
+fn open_inode(path: &Path, omode: c_int) -> Result<IGuard<IRef>> {
     let ip = if omode & O_CREATE != 0 {
-        create(path, T_FILE, 0, 0)?
+        create(path, FileType::File, 0, 0)?
     } else {
-        let ip = namei(path)?.into_locked();
-        if ip.ty == T_DIR && omode != O_RDONLY {
-            return None;
+        let ip = namei(path).ok_or(Error)?.into_locked();
+        if ip.ty == FileType::Dir && omode != O_RDONLY {
+            return Err(Error);
         }
         ip
     };
 
-    if ip.ty == T_DEVICE && !(0..NDEV).contains(&ip.major) {
-        return None;
+    if ip.ty == FileType::Device && !(0..NDEV).contains(&ip.major) {
+        return Err(Error);
     }
-    Some(ip)
+    Ok(ip)
 }
 
-pub fn sys_open() -> u64 {
-    let omode = arg_int(1);
-    let Some(path) = arg_path(0) else { return ERR };
+pub fn sys_open() -> Result<u64> {
+    let omode: c_int = arg(1)?;
+    let path: Path = arg(0)?;
 
-    begin_op();
+    let _op = begin_op();
 
-    let Some(mut ip) = open_inode(&path, omode) else {
-        end_op();
-        return ERR;
-    };
+    let mut ip = open_inode(&path, omode)?;
 
     // Find the descriptor first: once the file is made, nothing may
     // fail, since dropping its last reference here would start a
     // transaction inside this one.
-    let Some(fd) = free_fd() else {
-        drop(ip); // iunlockput
-        end_op();
-        return ERR;
-    };
+    // (On an error return, ip is iunlockput, then the op ends.)
+    let fd = free_fd().ok_or(Error)?;
 
     let iref = ip.iref().clone(); // idup, for the file
-    let kind = if ip.ty == T_DEVICE {
+    let kind = if ip.ty == FileType::Device {
         Kind::Device {
             ip: iref,
             major: ip.major,
@@ -344,95 +322,85 @@ pub fn sys_open() -> u64 {
     };
     // (If the table is full, the file and its reference are dropped,
     // but ip keeps the inode.)
-    let Some(f) = filealloc(file) else {
-        drop(ip); // iunlockput
-        end_op();
-        return ERR;
-    };
+    let f = filealloc(file).ok_or(Error)?;
     ofile()[fd].set(Some(f));
 
-    if omode & O_TRUNC != 0 && ip.ty == T_FILE {
+    if omode & O_TRUNC != 0 && ip.ty == FileType::File {
         ip.trunc();
     }
 
-    drop(ip); // iunlockput: the file keeps its own reference
-    end_op();
-
-    fd as u64
+    // iunlockput(ip), then end_op: the file keeps its own reference.
+    Ok(fd as u64)
 }
 
 /// create() for mkdir and mknod: make the inode and drop it.
-fn create_and_put(ty: c_short, major: c_short, minor: c_short) -> u64 {
-    begin_op();
-    let ip = arg_path(0).and_then(|path| create(&path, ty, major, minor));
-    let ok = ip.is_some();
+fn create_and_put(ty: FileType, major: c_short, minor: c_short) -> Result<u64> {
+    let _op = begin_op();
+    let path: Path = arg(0)?;
+    let ip = create(&path, ty, major, minor)?;
     drop(ip); // iunlockput
-    end_op();
-    if ok { 0 } else { ERR }
+    Ok(0)
 }
 
-pub fn sys_mkdir() -> u64 {
-    create_and_put(T_DIR, 0, 0)
+pub fn sys_mkdir() -> Result<u64> {
+    create_and_put(FileType::Dir, 0, 0)
 }
 
-pub fn sys_mknod() -> u64 {
-    let major = arg_int(1) as c_short;
-    let minor = arg_int(2) as c_short;
-    create_and_put(T_DEVICE, major, minor)
+pub fn sys_mknod() -> Result<u64> {
+    let major = arg::<c_int>(1)? as c_short;
+    let minor = arg::<c_int>(2)? as c_short;
+    create_and_put(FileType::Device, major, minor)
 }
 
-pub fn sys_chdir() -> u64 {
+pub fn sys_chdir() -> Result<u64> {
     let cwd = &ffi::current().data().cwd;
 
-    begin_op();
-    let ip = arg_path(0).and_then(|path| namei(&path));
-    let ok = match ip {
-        Some(ip) if ip.lock().ty == T_DIR => {
-            drop(cwd.replace(Some(ip))); // iput the old one
-            true
-        }
-        _ => false, // iput
-    };
-    end_op();
-    if ok { 0 } else { ERR }
+    let _op = begin_op();
+    let path: Path = arg(0)?;
+    let ip = namei(&path).ok_or(Error)?;
+    if ip.lock().ty != FileType::Dir {
+        return Err(Error); // iput
+    }
+    drop(cwd.replace(Some(ip))); // iput the old one
+    Ok(0)
 }
 
 /// Copy the user's argv (at uargv) into kalloc()ed pages, one for each
-/// argument. Returns the number of arguments, or None on error; pages
-/// may be partly filled either way, and are freed when dropped.
-fn fetch_argv(uargv: UserAddr, pages: &mut [Option<PageBox>; MAXARG]) -> Option<usize> {
+/// argument. Returns the number of arguments; pages may be partly
+/// filled either way, and are freed when dropped.
+fn fetch_argv(uargv: UserAddr, pages: &mut [Option<PageBox>; MAXARG]) -> Result<usize> {
     for (i, slot) in pages.iter_mut().enumerate() {
         let uarg = fetchaddr(uargv + size_of::<u64>() * i)?;
         if uarg == 0 {
-            return Some(i);
+            return Ok(i);
         }
-        let page = slot.insert(PageBox::new()?);
+        let page = slot.insert(PageBox::new().ok_or(Error)?);
         fetchstr(UserAddr(uarg as usize), &mut page.0)?;
     }
-    None // too many arguments
+    Err(Error) // too many arguments
 }
 
-pub fn sys_exec() -> u64 {
-    let uargv = arg_addr(1);
-    let Some(path) = arg_path(0) else { return ERR };
-    let Ok(path) = CStr::from_bytes_until_nul(&path) else { return ERR };
+pub fn sys_exec() -> Result<u64> {
+    let uargv: UserAddr = arg(1)?;
+    let path: Path = arg(0)?;
+    let path = CStr::from_bytes_until_nul(&path).map_err(|_| Error)?;
 
     let mut pages = [const { None }; MAXARG];
-    let Some(argc) = fetch_argv(uargv, &mut pages) else { return ERR };
+    let argc = fetch_argv(uargv, &mut pages)?;
 
     let mut argv = [c""; MAXARG];
     for (a, page) in argv.iter_mut().zip(&pages[..argc]) {
         // fetchstr() found a nul in each page.
-        let Some(Ok(arg)) = page.as_ref().map(|p| CStr::from_bytes_until_nul(&p.0)) else { return ERR };
-        *a = arg;
+        let page = page.as_ref().ok_or(Error)?;
+        *a = CStr::from_bytes_until_nul(&page.0).map_err(|_| Error)?;
     }
 
-    ret(ffi::kexec(path, &argv[..argc])) // pages are freed after
+    Ok(ffi::kexec(path, &argv[..argc])? as u64) // pages are freed after
 }
 
-pub fn sys_pipe() -> u64 {
-    let fdarray = arg_addr(0); // user pointer to array of two integers
-    let Some((r, w)) = pipealloc() else { return ERR };
+pub fn sys_pipe() -> Result<u64> {
+    let fdarray: UserAddr = arg(0)?; // user pointer to array of two integers
+    let (r, w) = pipealloc().ok_or(Error)?;
     let rf = filealloc(File {
         readable: true,
         writable: false,
@@ -444,20 +412,20 @@ pub fn sys_pipe() -> u64 {
         kind: Kind::Pipe(w),
     });
     // On any error below, dropping the files closes them.
-    let (Some(rf), Some(wf)) = (rf, wf) else { return ERR };
+    let (Some(rf), Some(wf)) = (rf, wf) else { return Err(Error) };
 
-    let Some(fd0) = fdalloc(rf) else { return ERR };
-    let Some(fd1) = fdalloc(wf) else {
+    let fd0 = fdalloc(rf)?;
+    let Ok(fd1) = fdalloc(wf) else {
         drop(ofile()[fd0].take());
-        return ERR;
+        return Err(Error);
     };
 
     let d = ffi::current().data();
     let copy = |i: usize, fd: usize| d.copyout(fdarray + i * size_of::<c_int>(), &(fd as c_int).to_ne_bytes());
-    if copy(0, fd0) < 0 || copy(1, fd1) < 0 {
+    if copy(0, fd0).is_err() || copy(1, fd1).is_err() {
         drop(ofile()[fd0].take());
         drop(ofile()[fd1].take());
-        return ERR;
+        return Err(Error);
     }
-    0
+    Ok(0)
 }

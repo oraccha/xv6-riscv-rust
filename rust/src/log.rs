@@ -25,11 +25,18 @@
 //! writes log.lh without holding log.lock, relying on `committing` to
 //! keep everyone else out. Here end_op() instead moves the header out
 //! of the locked state, and the commit works on that owned copy.
+//!
+//! begin_op() returns an `Op`, and dropping it is end_op(), so every
+//! return path of a system call ends its operation. Locals declared
+//! after the `Op` (inodes, buffers) are dropped before it, inside the
+//! operation, as end_op() must come after the last iput().
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::mem;
 
-use crate::bio::{BSIZE, BufGuard, Pod};
+use crate::proc::Chan;
+use crate::bio::{BSIZE, BlockNo, BufGuard, Pod};
+use crate::error::Result;
 use crate::ffi::{self, Superblock, kpanic};
 use crate::spinlock::SpinLock;
 
@@ -90,8 +97,8 @@ static LOG: SpinLock<Log> = SpinLock::new(
 );
 
 // Everyone waiting on the log sleeps on &LOG.
-fn log_chan() -> *mut c_void {
-    &raw const LOG as *mut c_void
+fn log_chan() -> Chan {
+    Chan::of(&LOG)
 }
 
 /// Where the log lives on disk; fixed after initlog().
@@ -103,7 +110,7 @@ struct Disk {
 
 impl Disk {
     fn log_block(self, tail: usize) -> BufGuard {
-        BufGuard::read(self.dev, self.start + tail as u32 + 1)
+        BufGuard::read(self.dev, BlockNo(self.start + tail as u32 + 1))
     }
 
     // Copy committed blocks from log to their home location
@@ -113,7 +120,7 @@ impl Disk {
                 printk!("recovering tail {} dst {}\n", tail, blockno);
             }
             let lbuf = self.log_block(tail); // read log block
-            let mut dbuf = BufGuard::read(self.dev, blockno as u32); // read dst
+            let mut dbuf = BufGuard::read(self.dev, BlockNo(blockno as u32)); // read dst
             dbuf.data = lbuf.data; // copy block to dst
             dbuf.write(); // write dst to disk
             if !recovering {
@@ -124,7 +131,7 @@ impl Disk {
 
     // Read the log header from disk into the in-memory log header
     fn read_head(self) -> LogHeader {
-        let buf = BufGuard::read(self.dev, self.start);
+        let buf = BufGuard::read(self.dev, BlockNo(self.start));
         let disk: &LogHeader = buf.view();
         let mut lh = LogHeader::EMPTY;
         lh.n = disk.n;
@@ -136,7 +143,7 @@ impl Disk {
     // This is the true point at which the
     // current transaction commits.
     fn write_head(self, lh: &LogHeader) {
-        let mut buf = BufGuard::read(self.dev, self.start);
+        let mut buf = BufGuard::read(self.dev, BlockNo(self.start));
         let hb: &mut LogHeader = buf.view_mut();
         hb.n = lh.n;
         hb.block[..lh.n as usize].copy_from_slice(lh.blocks());
@@ -147,7 +154,7 @@ impl Disk {
     fn write_log(self, lh: &LogHeader) {
         for (tail, &blockno) in lh.blocks().iter().enumerate() {
             let mut to = self.log_block(tail); // log block
-            let from = BufGuard::read(self.dev, blockno as u32); // cache block
+            let from = BufGuard::read(self.dev, BlockNo(blockno as u32)); // cache block
             to.data = from.data;
             to.write(); // write the log
         }
@@ -183,28 +190,35 @@ pub fn initlog(dev: c_int, sb: &Superblock) {
     disk.recover_from_log();
 }
 
+/// An FS operation, from begin_op() until it is dropped (end_op).
+#[must_use = "dropping the Op ends the operation"]
+pub struct Op(());
+
+impl Drop for Op {
+    fn drop(&mut self) {
+        end_op();
+    }
+}
+
 // called at the start of each FS system call.
-pub fn begin_op() {
+pub fn begin_op() -> Op {
     let mut log = LOG.lock();
     loop {
         // Wait while a commit is running, or if this op might exhaust
         // log space; wait for commit.
         let reserved = log.lh.n as usize + (log.outstanding as usize + 1) * MAXOPBLOCKS;
         if log.committing || reserved > LOGBLOCKS {
-            ffi::sleep_prepare(log_chan());
-            drop(log);
-            ffi::sleep();
-            log = LOG.lock();
+            log = ffi::sleep_on(log_chan(), log);
         } else {
             log.outstanding += 1;
-            break;
+            return Op(());
         }
     }
 }
 
-// called at the end of each FS system call.
+// called at the end of each FS system call (when its Op is dropped).
 // commits if this was the last outstanding operation.
-pub fn end_op() {
+fn end_op() {
     let to_commit = {
         let mut log = LOG.lock();
         log.outstanding -= 1;
@@ -257,7 +271,7 @@ pub fn log_write(b: &BufGuard) {
         kpanic(c"log_write outside of trans");
     }
 
-    let blockno = b.blockno() as c_int;
+    let blockno = b.blockno().0 as c_int;
     let n = log.lh.n as usize;
     // log absorption: a block already in this transaction keeps its slot.
     let i = log.lh.blocks().iter().position(|&x| x == blockno).unwrap_or(n);
@@ -269,16 +283,13 @@ pub fn log_write(b: &BufGuard) {
     }
 }
 
-pub fn sys_sync() -> u64 {
+pub fn sys_sync() -> Result<u64> {
     let mut log = LOG.lock();
     if log.committing || log.outstanding > 0 {
         let n = log.ncommit + 1;
         while log.ncommit < n {
-            ffi::sleep_prepare(log_chan());
-            drop(log);
-            ffi::sleep();
-            log = LOG.lock();
+            log = ffi::sleep_on(log_chan(), log);
         }
     }
-    0
+    Ok(0)
 }

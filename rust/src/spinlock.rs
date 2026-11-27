@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::ffi::{self, Cpu};
 use crate::proc::mycpu_intr_off;
-use crate::riscv::{SSTATUS_SIE, intr_get, intr_on, rc_sstatus};
+use crate::riscv::{intr_get, intr_off_was_on, intr_on};
 
 /// struct spinlock (kernel/spinlock.h)
 ///
@@ -148,6 +148,14 @@ pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
 }
 
+impl<'a, T> SpinLockGuard<'a, T> {
+    /// The lock that g holds. (Not a method, so that it can't hide one
+    /// of T's.)
+    pub fn spinlock(g: &Self) -> &'a SpinLock<T> {
+        g.lock
+    }
+}
+
 // While the guard exists the lock is held, so no one else reaches data.
 impl<T> Deref for SpinLockGuard<'_, T> {
     type Target = T;
@@ -181,8 +189,7 @@ pub fn push_off() {
 fn push_off_cpu() -> &'static Cpu {
     // disable interrupts to prevent an involuntary context
     // switch while using mycpu().
-    let flags = rc_sstatus(SSTATUS_SIE);
-    let old = flags & SSTATUS_SIE != 0;
+    let old = intr_off_was_on();
 
     let c = mycpu_intr_off();
     if c.noff.get() == 0 {

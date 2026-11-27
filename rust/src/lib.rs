@@ -17,12 +17,14 @@ pub mod printk;
 
 pub mod bio;
 pub mod console;
+pub mod error;
 pub mod exec;
 pub mod ffi;
 pub mod file;
 pub mod fs;
 pub mod kalloc;
 pub mod log;
+pub mod once;
 pub mod kmain; // main.c (a module named main would be taken for a binary)
 pub mod param;
 pub mod pipe;

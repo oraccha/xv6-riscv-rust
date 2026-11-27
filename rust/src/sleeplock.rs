@@ -4,9 +4,10 @@
 //! protects, like `SpinLock<T>`.
 
 use core::cell::UnsafeCell;
-use core::ffi::{CStr, c_int, c_void};
+use core::ffi::{CStr, c_int};
 use core::ops::{Deref, DerefMut};
 
+use crate::proc::Chan;
 use crate::ffi;
 use crate::spinlock::SpinLock;
 
@@ -35,17 +36,14 @@ impl<T> SleepLock<T> {
     }
 
     // Waiters sleep on the lock's address.
-    fn chan(&self) -> *mut c_void {
-        self as *const Self as *mut c_void
+    fn chan(&self) -> Chan {
+        Chan::of(self)
     }
 
     pub fn lock(&self) -> SleepLockGuard<'_, T> {
         let mut st = self.state.lock();
         while st.locked {
-            ffi::sleep_prepare(self.chan());
-            drop(st);
-            ffi::sleep();
-            st = self.state.lock();
+            st = ffi::sleep_on(self.chan(), st);
         }
         st.locked = true;
         st.pid = mypid();

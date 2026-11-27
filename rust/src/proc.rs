@@ -27,24 +27,26 @@
 //! is enforced by the type. It must be acquired before any p->lock.
 
 use core::cell::{Cell, UnsafeCell};
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int};
 use core::marker::PhantomData;
 use core::mem::size_of;
+use core::num::NonZeroUsize;
 use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::ffi::{self, kpanic};
+use crate::error::{Error, Result};
 use crate::file::FileRef;
 use crate::fs::{IRef, fsinit, namei};
-use crate::kalloc::{Page, PageBox, kalloc, kfree};
-use crate::log::{begin_op, end_op};
+use crate::kalloc::PageBox;
+use crate::log::begin_op;
 use crate::param::{MAXVA, PGSIZE, TRAMPOLINE};
 pub use crate::param::TRAPFRAME;
 use crate::printk::Cstr;
 use crate::riscv::{intr_get, intr_off, intr_on, r_tp, wfi};
 use crate::spinlock::{SpinLock, SpinLockGuard, pop_off, push_off};
-use crate::vm::{PTE_R, PTE_W, PageTable, UserAddr, UserPageTable, kvmmap};
+use crate::vm::{PTE_R, PTE_W, PageTable, PhysAddr, UserAddr, UserPageTable, kvmmap};
 
 pub const NPROC: usize = 64; // maximum number of processes (param.h)
 pub const NCPU: usize = 8; // maximum number of CPUs (param.h)
@@ -151,6 +153,9 @@ const _: () = {
 };
 
 impl Trapframe {
+    // Every field is a Cell<u64>, for which all zeros is a valid value.
+    const ZERO: Trapframe = unsafe { core::mem::zeroed() };
+
     /// Overwrite all of this trapframe with a copy of src.
     pub fn copy_from(&self, src: &Trapframe) {
         if ptr::eq(self, src) {
@@ -175,18 +180,20 @@ pub enum ProcState {
 /// The part of a process protected by p->lock.
 pub struct ProcInner {
     pub state: ProcState,  // Process state
-    pub chan: *mut c_void, // If non-zero, sleeping on chan
-    pub killed: bool,      // If true, have been killed
-    pub xstate: c_int,     // Exit status to be returned to parent's wait
-    context: Context,      // swtch() here to run process
-    name: [u8; 16],        // Process name (debugging)
+    pub chan: Option<Chan>, // If Some, sleeping on chan
+    pub killed: bool,       // If true, have been killed
+    pub xstate: c_int,      // Exit status to be returned to parent's wait
+    context: Context,       // swtch() here to run process
+    name: [u8; 16],         // Process name (debugging)
 }
 
 /// The part of a process private to it, so p->lock need not be held.
 pub struct ProcData {
     sz: Cell<usize>,                      // Size of process memory (bytes)
     pagetable: Cell<Option<UserPageTable>>, // User page table
-    trapframe: Cell<*mut Trapframe>,      // data page for trampoline.S
+    // data page for trampoline.S. Set by allocproc() and taken by
+    // freeproc(), while no one else uses the process.
+    trapframe: UnsafeCell<Option<PageBox<Trapframe>>>,
     pub ofile: [Cell<Option<FileRef>>; NOFILE], // Open files
     pub cwd: Cell<Option<IRef>>,          // Current directory
 }
@@ -209,7 +216,7 @@ impl Proc {
                 c"proc",
                 ProcInner {
                     state: ProcState::Unused,
-                    chan: ptr::null_mut(),
+                    chan: None,
                     killed: false,
                     xstate: 0,
                     context: Context::ZERO,
@@ -220,7 +227,7 @@ impl Proc {
             data: ProcData {
                 sz: Cell::new(0),
                 pagetable: Cell::new(None),
-                trapframe: Cell::new(ptr::null_mut()),
+                trapframe: UnsafeCell::new(None),
                 ofile: [const { Cell::new(None) }; NOFILE],
                 cwd: Cell::new(None),
             },
@@ -330,34 +337,44 @@ impl ProcData {
     }
 
     pub fn trapframe(&self) -> &Trapframe {
-        // Allocated in allocproc() and freed only by freeproc(), after
-        // the process has exited.
-        unsafe { &*self.trapframe.get() }
+        // Changed only by allocproc() and freeproc(), before the process
+        // runs and after it has exited.
+        match unsafe { &*self.trapframe.get() } {
+            Some(tf) => tf,
+            None => kpanic(c"no trapframe"),
+        }
     }
 
-    pub fn trapframe_ptr(&self) -> *mut Trapframe {
-        self.trapframe.get()
+    /// The trapframe's physical address, for the page table to map.
+    pub fn trapframe_pa(&self) -> PhysAddr {
+        PhysAddr::of(NonNull::from(self.trapframe()))
     }
 
-    /// Copy src to user address dst. Returns 0 on success, -1 on error.
+    /// Install a trapframe, or take it away, returning the old one.
+    /// For allocproc() and freeproc(), whose guard says p->lock is held
+    /// and the process is not running, so no one uses the trapframe.
+    fn replace_trapframe(&self, _g: &ProcGuard<'_>, tf: Option<PageBox<Trapframe>>) -> Option<PageBox<Trapframe>> {
+        unsafe { core::mem::replace(&mut *self.trapframe.get(), tf) }
+    }
+
+    /// Copy src to user address dst.
     #[inline(never)] // (called from many places)
-    pub fn copyout(&self, dst: UserAddr, src: &[u8]) -> c_int {
+    pub fn copyout(&self, dst: UserAddr, src: &[u8]) -> Result<()> {
         let sz = self.sz();
         self.with_pagetable(|pt| pt.copyout(sz, dst, src))
     }
 
     /// Copy dst.len() bytes from user address src into dst.
-    /// Returns 0 on success, -1 on error.
     #[inline(never)] // (called from many places)
-    pub fn copyin(&self, dst: &mut [u8], src: UserAddr) -> c_int {
+    pub fn copyin(&self, dst: &mut [u8], src: UserAddr) -> Result<()> {
         let sz = self.sz();
         self.with_pagetable(|pt| pt.copyin(sz, dst, src))
     }
 
     /// Copy a nul-terminated string from user address src into dst.
-    /// Returns 0 on success, -1 on error.
+    /// Returns its length, not including the nul.
     #[inline(never)] // (called from many places)
-    pub fn copyinstr(&self, dst: &mut [c_char], src: UserAddr) -> c_int {
+    pub fn copyinstr(&self, dst: &mut [c_char], src: UserAddr) -> Result<usize> {
         let sz = self.sz();
         self.with_pagetable(|pt| pt.copyinstr(sz, dst, src))
     }
@@ -441,7 +458,7 @@ pub fn proc_mapstacks(kpgtbl: &mut PageTable) {
     for i in 0..NPROC {
         let Some(stack) = PageBox::new() else { kpanic(c"kalloc") };
         // The stacks are never freed.
-        unsafe { kvmmap(kpgtbl, kstack(i), stack.into_raw().as_ptr() as usize, PGSIZE, PTE_R | PTE_W) };
+        unsafe { kvmmap(kpgtbl, kstack(i), PhysAddr::of(stack.into_raw()), PGSIZE, PTE_R | PTE_W) };
     }
 }
 
@@ -511,16 +528,15 @@ fn allocproc() -> Option<ProcGuard<'static>> {
     g.state = ProcState::Used;
 
     // Allocate a trapframe page.
-    let Some(tf) = kalloc() else {
+    let Some(tf) = PageBox::new_with(Trapframe::ZERO) else {
         freeproc(&mut g);
         return None;
     };
-    let tf = tf.cast::<Trapframe>().as_ptr();
-    p.data.trapframe.set(tf);
+    p.data.replace_trapframe(&g, Some(tf));
 
     // An empty user page table. freeproc() frees the trapframe only
     // after the page table.
-    let Some(pagetable) = (unsafe { UserPageTable::new(tf as usize) }) else {
+    let Some(pagetable) = (unsafe { UserPageTable::new(p.data.trapframe_pa()) }) else {
         freeproc(&mut g);
         return None;
     };
@@ -545,15 +561,12 @@ fn allocproc() -> Option<ProcGuard<'static>> {
 fn freeproc(g: &mut ProcGuard<'_>) {
     let d = &g.p.data;
     drop(d.pagetable.take()); // frees the user memory
-    if let Some(tf) = NonNull::new(d.trapframe.replace(ptr::null_mut())) {
-        // From allocproc(); the page table that mapped it is gone, and
-        // the process is not running.
-        unsafe { kfree(tf.cast::<Page>()) };
-    }
+    // Then the trapframe, now that the page table that mapped it is gone.
+    drop(d.replace_trapframe(g, None));
     d.sz.set(0);
     g.name = [0; 16];
     g.p.pid.store(0, Ordering::Relaxed);
-    g.chan = ptr::null_mut();
+    g.chan = None;
     g.killed = false;
     g.xstate = 0;
     g.state = ProcState::Unused;
@@ -572,34 +585,31 @@ pub fn userinit() {
 }
 
 // Grow or shrink user memory by n bytes.
-// Return 0 on success, -1 on failure.
-pub fn growproc(n: c_int) -> c_int {
+pub fn growproc(n: c_int) -> Result<()> {
     let d = current().data();
     let mut sz = d.sz();
 
     if n > 0 {
         let new = sz + n as usize;
-        match d.with_pagetable(|pt| pt.grow(sz, new, PTE_W)) {
-            Some(new) => sz = new,
-            None => return -1,
-        }
+        sz = d.with_pagetable(|pt| pt.grow(sz, new, PTE_W)).ok_or(Error)?;
     } else if n < 0 {
         let new = sz.wrapping_add(n as isize as usize);
         sz = d.with_pagetable(|pt| pt.shrink(sz, new));
     }
     d.set_sz(sz);
-    0
+    Ok(())
 }
 
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
-pub fn kfork() -> c_int {
+// Returns the child's pid.
+pub fn kfork() -> Result<c_int> {
     let p = current();
     let d = p.data();
     let name = p.name(); // (before taking the child's lock)
 
     // Allocate process.
-    let Some(mut g) = allocproc() else { return -1 };
+    let mut g = allocproc().ok_or(Error)?;
     let np = g.p;
     // The child is not runnable yet, and its lock is held.
     let nd = &np.data;
@@ -607,7 +617,7 @@ pub fn kfork() -> c_int {
     // Copy user memory from parent to child.
     if !d.with_pagetable(|pt| nd.with_pagetable(|npt| npt.copy_from(pt, d.sz()))) {
         freeproc(&mut g);
-        return -1;
+        return Err(Error);
     }
     nd.sz.set(d.sz());
 
@@ -637,7 +647,7 @@ pub fn kfork() -> c_int {
 
     np.lock().state = ProcState::Runnable;
 
-    pid
+    Ok(pid)
 }
 
 // Pass p's abandoned children to init.
@@ -646,7 +656,7 @@ fn reparent(p: &Proc, parents: &mut SpinLockGuard<'_, Parents>) {
     for pp in parents.parent.iter_mut() {
         if pp.is_some_and(|pp| ptr::eq(pp, p)) {
             *pp = Some(initproc());
-            wakeup(initproc() as *const Proc as *mut c_void);
+            wakeup(Chan::of(initproc()));
         }
     }
 }
@@ -667,9 +677,10 @@ pub fn kexit(status: c_int) -> ! {
         drop(of.take()); // fileclose
     }
 
-    begin_op();
-    drop(d.cwd.take()); // iput
-    end_op();
+    {
+        let _op = begin_op();
+        drop(d.cwd.take()); // iput
+    }
 
     let mut parents = WAIT.lock();
 
@@ -677,8 +688,9 @@ pub fn kexit(status: c_int) -> ! {
     reparent(&p, &mut parents);
 
     // Parent might be sleeping in wait().
-    let parent = parents.parent[proc_index(&p)].map_or(ptr::null(), |pp| pp as *const Proc);
-    wakeup(parent as *mut c_void);
+    if let Some(parent) = parents.parent[proc_index(&p)] {
+        wakeup(Chan::of(parent));
+    }
 
     let mut g = p.lock();
 
@@ -693,8 +705,8 @@ pub fn kexit(status: c_int) -> ! {
 }
 
 // Wait for a child process to exit and return its pid.
-// Return -1 if this process has no children.
-pub fn kwait(addr: UserAddr) -> c_int {
+// Fails if this process has no children.
+pub fn kwait(addr: UserAddr) -> Result<c_int> {
     let p = current();
 
     let mut parents = WAIT.lock();
@@ -713,25 +725,22 @@ pub fn kwait(addr: UserAddr) -> c_int {
             if g.state == ProcState::Zombie {
                 // Found one.
                 let pid = pp.pid();
-                if !addr.is_null() && p.data().copyout(addr, &g.xstate.to_ne_bytes()) < 0 {
-                    return -1;
+                if !addr.is_null() {
+                    p.data().copyout(addr, &g.xstate.to_ne_bytes())?;
                 }
                 parents.parent[i] = None;
                 freeproc(&mut g);
-                return pid;
+                return Ok(pid);
             }
         }
 
         // No point waiting if we don't have any children.
         if !havekids || p.killed() {
-            return -1;
+            return Err(Error);
         }
 
         // Wait for a child to exit.
-        sleep_prepare(p.p as *const Proc as *mut c_void); //DOC: wait-sleep
-        drop(parents);
-        sleep();
-        parents = WAIT.lock();
+        parents = sleep_on(Chan::of(p.p), parents); //DOC: wait-sleep
     }
 }
 
@@ -842,11 +851,10 @@ extern "C" fn forkret() -> ! {
 
         // We can invoke kexec() now that file system is initialized.
         // Put the return value (argc) of kexec into a0.
-        let argc = ffi::kexec(c"/init", &[c"/init"]);
-        p.data().trapframe().a0.set(argc as i64 as u64);
-        if argc == -1 {
+        let Ok(argc) = ffi::kexec(c"/init", &[c"/init"]) else {
             kpanic(c"exec");
-        }
+        };
+        p.data().trapframe().a0.set(argc as u64);
     }
 
     // return to user space, mimicing usertrap()'s return.
@@ -859,38 +867,64 @@ extern "C" fn forkret() -> ! {
     }
 }
 
+/// A wait channel: the address of the object that sleepers wait on,
+/// as in C, where any pointer will do. Made from a reference, so it is
+/// never zero. (Objects of size 0 may share an address; don't use one.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Chan(NonZeroUsize);
+
+impl Chan {
+    pub fn of<T: ?Sized>(x: &T) -> Chan {
+        Chan(NonNull::from(x).addr())
+    }
+}
+
+/// Wait on chan, releasing g while asleep, and return g's lock held
+/// again. The caller rechecks its condition, as in C:
+///
+///     while !cond(&g) { g = sleep_on(chan, g); }
+///
+/// is sleep_prepare(chan); release(lk); sleep(); acquire(lk). Because
+/// sleep_prepare() runs while g is still held, a wakeup() that comes
+/// after the caller saw the condition false, but before sleep(), is not
+/// lost: it clears p->chan, and sleep() then returns at once.
+pub fn sleep_on<'a, T>(chan: Chan, g: SpinLockGuard<'a, T>) -> SpinLockGuard<'a, T> {
+    let lk = SpinLockGuard::spinlock(&g);
+    sleep_prepare(chan);
+    drop(g);
+    sleep();
+    lk.lock()
+}
+
 // Register current process as waiting for wakeups on chan.
-pub fn sleep_prepare(chan: *mut c_void) {
+fn sleep_prepare(chan: Chan) {
     let p = current();
 
     let mut g = p.lock();
-    if chan.is_null() {
-        kpanic(c"sleep_prepare: zero chan");
-    }
-    g.chan = chan;
+    g.chan = Some(chan);
 }
 
 // Put the thread to sleep.  Assumes sleep_prepare() was called before.
 // If the channel registered by sleep_prepare() has been woken up in
 // the meantime, do not go to sleep, and instead return immediately.
-pub fn sleep() {
+fn sleep() {
     let p = current();
 
     let mut g = p.lock();
-    if !g.chan.is_null() {
+    if g.chan.is_some() {
         g.state = ProcState::Sleeping;
         sched(&mut g);
     }
 }
 
 // Wake up all processes sleeping on channel chan.
-pub fn wakeup(chan: *mut c_void) {
+pub fn wakeup(chan: Chan) {
     for p in &proc {
         let mut g = p.lock();
-        if g.chan == chan {
+        if g.chan == Some(chan) {
             // If the process is waiting for wakeups on this channel,
             // signal that the wakeup happened by clearing p->chan.
-            g.chan = ptr::null_mut();
+            g.chan = None;
 
             // If this waiting process has gotten so far as to actually
             // go to sleep, also set it back to RUNNING.
@@ -904,9 +938,9 @@ pub fn wakeup(chan: *mut c_void) {
 // Kill the process with the given pid.
 // The victim won't exit until it tries to return
 // to user space (see usertrap() in trap.c).
-pub fn kkill(pid: c_int) -> c_int {
+pub fn kkill(pid: c_int) -> Result<()> {
     if pid == 0 {
-        return -1;
+        return Err(Error);
     }
 
     for p in &proc {
@@ -917,10 +951,10 @@ pub fn kkill(pid: c_int) -> c_int {
                 // Wake process from sleep().
                 g.state = ProcState::Runnable;
             }
-            return 0;
+            return Ok(());
         }
     }
-    -1
+    Err(Error)
 }
 
 // Print a process listing to console.  For debugging.

@@ -4,9 +4,9 @@
 //! Rust port of kernel/trap.c. The C version's `ticks` and `tickslock`
 //! become a single SpinLock<u32>, TICKS.
 
-use core::ffi::c_void;
 use core::ptr::addr_of_mut;
 
+use crate::proc::Chan;
 use crate::ffi::{self, kpanic};
 use crate::param::{PGSIZE, TRAMPOLINE};
 use crate::plic::{plic_claim, plic_complete};
@@ -36,8 +36,8 @@ const SCAUSE_S_TIMER: u64 = 0x8000_0000_0000_0005; // supervisor timer interrupt
 /// address and are woken at every tick.
 pub static TICKS: SpinLock<u32> = SpinLock::new(c"time", 0);
 
-pub fn ticks_chan(ticks: &u32) -> *mut c_void {
-    ticks as *const u32 as *mut c_void
+pub fn ticks_chan(ticks: &u32) -> Chan {
+    Chan::of(ticks)
 }
 
 unsafe extern "C" {
@@ -53,7 +53,8 @@ pub fn trapinit() {
 
 // set up to take exceptions and traps while in the kernel.
 pub fn trapinithart() {
-    w_stvec(kernelvec as *const () as u64);
+    // kernelvec is kernel code, always mapped.
+    unsafe { w_stvec(kernelvec as *const () as u64) };
 }
 
 /// Which kind of device interrupt devintr() handled.
@@ -76,7 +77,7 @@ pub extern "C" fn usertrap() -> u64 {
 
     // send interrupts and exceptions to kerneltrap(),
     // since we're now in the kernel.
-    w_stvec(kernelvec as *const () as u64); //DOC: kernelvec
+    unsafe { w_stvec(kernelvec as *const () as u64) }; //DOC: kernelvec
 
     // syscall() can replace the page table and the trapframe contents
     // (exec); d's accessors read them anew at each use.
@@ -146,7 +147,9 @@ pub fn prepare_return() {
 
     // send syscalls, interrupts, and exceptions to uservec in trampoline.S
     let uservec_offset = addr_of_mut!(uservec) as usize - addr_of_mut!(ffi::trampoline) as usize;
-    w_stvec((TRAMPOLINE + uservec_offset) as u64);
+    // uservec in the trampoline page, which every page table maps at
+    // TRAMPOLINE. Interrupts are off, so no trap comes before sret.
+    unsafe { w_stvec((TRAMPOLINE + uservec_offset) as u64) };
 
     // set up trapframe values that uservec will need when
     // the process next traps into the kernel.
@@ -162,10 +165,12 @@ pub fn prepare_return() {
     let mut x = r_sstatus();
     x &= !SSTATUS_SPP; // clear SPP to 0 for user mode
     x |= SSTATUS_SPIE; // enable interrupts in user mode
-    w_sstatus(x);
-
     // set S Exception Program Counter to the saved user pc.
-    w_sepc(tf.epc.get());
+    // sret then resumes the user process where it left off.
+    unsafe {
+        w_sstatus(x);
+        w_sepc(tf.epc.get());
+    }
 }
 
 // interrupts and exceptions from kernel code go here via kernelvec,
@@ -196,8 +201,11 @@ pub extern "C" fn kerneltrap() {
 
     // the yield() may have caused some traps to occur,
     // so restore trap registers for use by kernelvec.S's sepc instruction.
-    w_sepc(sepc);
-    w_sstatus(sstatus);
+    // The values saved on entry, for the interrupted kernel code.
+    unsafe {
+        w_sepc(sepc);
+        w_sstatus(sstatus);
+    }
 }
 
 fn clockintr() {

@@ -9,11 +9,11 @@
 //! and status bytes) is accessed with volatile operations and ordered
 //! with io_fence(), since the device works on it outside Rust's view.
 
-use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr::{self, read_volatile, write_volatile};
 
-use crate::bio::BSIZE;
+use crate::proc::Chan;
+use crate::bio::{BSIZE, BlockNo};
 use crate::ffi::{self, kpanic};
 use crate::kalloc::kalloc_zeroed;
 use crate::param::{PGSIZE, VIRTIO0};
@@ -202,13 +202,13 @@ impl Disk {
     }
 
     // Processes waiting for a free descriptor sleep on &free[0].
-    fn free_chan(&self) -> *mut c_void {
-        &raw const self.free as *mut c_void
+    fn free_chan(&self) -> Chan {
+        Chan::of(&self.free)
     }
 
     // A process waiting for request id to finish sleeps on &info[id].
-    fn done_chan(&self, id: usize) -> *mut c_void {
-        &raw const self.info[id] as *mut c_void
+    fn done_chan(&self, id: usize) -> Chan {
+        Chan::of(&self.info[id])
     }
 
     // find a free descriptor, mark it non-free, return its index.
@@ -377,8 +377,8 @@ pub fn virtio_disk_init() {
 /// Read or write block blockno to or from data, and wait for the disk to
 /// finish. data is borrowed exclusively for the whole transfer, so the
 /// device's DMA cannot race with other uses of it.
-pub fn virtio_disk_rw(blockno: u32, data: &mut [u8; BSIZE], write: bool) {
-    let sector = blockno as u64 * (BSIZE / 512) as u64;
+pub fn virtio_disk_rw(blockno: BlockNo, data: &mut [u8; BSIZE], write: bool) {
+    let sector = blockno.0 as u64 * (BSIZE / 512) as u64;
 
     let mut disk = DISK.lock();
 
@@ -391,10 +391,7 @@ pub fn virtio_disk_rw(blockno: u32, data: &mut [u8; BSIZE], write: bool) {
         if let Some(idx) = disk.alloc3_desc() {
             break idx;
         }
-        ffi::sleep_prepare(disk.free_chan());
-        drop(disk);
-        ffi::sleep();
-        disk = DISK.lock();
+        disk = ffi::sleep_on(disk.free_chan(), disk);
     };
 
     // format the three descriptors.
@@ -453,10 +450,7 @@ pub fn virtio_disk_rw(blockno: u32, data: &mut [u8; BSIZE], write: bool) {
 
     // Wait for virtio_disk_intr() to say request has finished.
     while !disk.info[idx[0]].done {
-        ffi::sleep_prepare(disk.done_chan(idx[0]));
-        drop(disk);
-        ffi::sleep();
-        disk = DISK.lock();
+        disk = ffi::sleep_on(disk.done_chan(idx[0]), disk);
     }
 
     disk.free_chain(idx[0]);

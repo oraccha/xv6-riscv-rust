@@ -52,7 +52,7 @@ pub extern "C" fn start() -> ! {
     csr_write!("mepc", main as *const () as u64);
 
     // disable paging for now.
-    w_satp(0);
+    unsafe { w_satp(0) };
 
     // delegate all interrupts and exceptions to supervisor mode.
     csr_write!("medeleg", 0xffff_u64);

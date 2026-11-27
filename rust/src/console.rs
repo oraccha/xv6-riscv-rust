@@ -10,8 +10,10 @@
 //! Rust port of kernel/console.c. The input line buffer lives in a
 //! `SpinLock<Cons>`.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 
+use crate::error::{Error, Result};
+use crate::proc::Chan;
 use crate::ffi;
 use crate::spinlock::SpinLock;
 use crate::vm::UserAddr;
@@ -57,8 +59,8 @@ impl Cons {
     }
 
     // consoleread() sleeps on &cons.r.
-    fn read_chan(&self) -> *mut c_void {
-        &raw const self.r as *mut c_void
+    fn read_chan(&self) -> Chan {
+        Chan::of(&self.r)
     }
 }
 
@@ -76,27 +78,27 @@ static CONS: SpinLock<Cons> = SpinLock::new(
 // user write() system calls to the console go here.
 // uses sleep() and UART interrupts.
 //
-pub fn consolewrite(src: UserAddr, n: c_int) -> c_int {
+pub fn consolewrite(src: UserAddr, n: usize) -> Result<usize> {
     let mut buf = [0u8; 32]; // move batches from user space to uart.
     let mut i = 0;
 
     while i < n {
-        let nn = (n - i).min(buf.len() as c_int);
-        if ffi::current().data().copyin(&mut buf[..nn as usize], src + i as usize) < 0 {
+        let nn = (n - i).min(buf.len());
+        if ffi::current().data().copyin(&mut buf[..nn], src + i).is_err() {
             break;
         }
-        uartwrite(&buf[..nn as usize]);
+        uartwrite(&buf[..nn]);
         i += nn;
     }
 
-    i
+    Ok(i)
 }
 
 //
 // user read()s from the console go here.
 // copy (up to) a whole input line to the user address dst.
 //
-pub fn consoleread(dst: UserAddr, n: c_int) -> c_int {
+pub fn consoleread(dst: UserAddr, n: usize) -> Result<usize> {
     let target = n;
     let (mut dst, mut n) = (dst, n);
 
@@ -106,12 +108,9 @@ pub fn consoleread(dst: UserAddr, n: c_int) -> c_int {
         // input into cons.buffer.
         while cons.r == cons.w {
             if ffi::current().killed() {
-                return -1;
+                return Err(Error);
             }
-            ffi::sleep_prepare(cons.read_chan());
-            drop(cons);
-            ffi::sleep();
-            cons = CONS.lock();
+            cons = ffi::sleep_on(cons.read_chan(), cons);
         }
 
         let c = cons.at(cons.r);
@@ -128,7 +127,7 @@ pub fn consoleread(dst: UserAddr, n: c_int) -> c_int {
         }
 
         // copy the input byte to the user-space buffer.
-        if ffi::current().data().copyout(dst, &[c]) < 0 {
+        if ffi::current().data().copyout(dst, &[c]).is_err() {
             break;
         }
 
@@ -142,7 +141,7 @@ pub fn consoleread(dst: UserAddr, n: c_int) -> c_int {
         }
     }
 
-    target - n
+    Ok(target - n)
 }
 
 //

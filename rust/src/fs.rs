@@ -20,9 +20,11 @@ use core::ffi::{CStr, c_char, c_int, c_short};
 use core::mem::size_of;
 use core::ops::{Deref, DerefMut};
 
-use crate::bio::{BSIZE, BufGuard, Pod, bytes_of, bytes_of_mut};
+use crate::bio::{BSIZE, BlockNo, BufGuard, Pod, bytes_of, bytes_of_mut};
+use crate::error::{Error, Result};
 use crate::ffi::{self, Superblock, kpanic};
-use crate::log::{begin_op, end_op, initlog, log_write};
+use crate::log::{begin_op, initlog, log_write};
+use crate::once::Once;
 use crate::sleeplock::{SleepLock, SleepLockGuard};
 use crate::spinlock::SpinLock;
 use crate::vm::UserAddr;
@@ -36,9 +38,29 @@ const NINDIRECT: usize = BSIZE / size_of::<u32>();
 const MAXFILE: usize = NDIRECT + NINDIRECT;
 const NINODE: usize = 50; // maximum number of active i-nodes
 pub const DIRSIZ: usize = 14;
-pub const T_DIR: c_short = 1; // Directory
-pub const T_FILE: c_short = 2; // File
-pub const T_DEVICE: c_short = 3; // Device
+
+/// What an inode is (T_DIR, T_FILE and T_DEVICE in stat.h). On disk and
+/// in struct stat it is a short, with 0 for a free inode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileType {
+    Dir = 1,    // Directory
+    File = 2,   // File
+    Device = 3, // Device
+}
+
+impl FileType {
+    /// The type of an allocated on-disk inode; None if it is free (0)
+    /// or not a type.
+    fn from_disk(ty: c_short) -> Option<FileType> {
+        match ty {
+            1 => Some(FileType::Dir),
+            2 => Some(FileType::File),
+            3 => Some(FileType::Device),
+            _ => None,
+        }
+    }
+}
+
 pub const NLINK_MAX: c_short = 32767; // nlink is a short; refuse links past its maximum
 
 /// On-disk inode structure (struct dinode)
@@ -94,40 +116,51 @@ pub struct Stat {
     pub ino: u32,       // Inode number
     pub ty: c_short,    // Type of file
     pub nlink: c_short, // Number of links to file
+    pub _pad: [u8; 4],  // Explicit, so it is zeroed like the rest
     pub size: u64,      // Size of file in bytes
 }
 
-const _: () = assert!(size_of::<Stat>() == 24);
-
-// Plain data with no padding (checked by the size above).
+// Plain data with no padding: each field starts where the one before
+// ends, and the last one ends the struct. (Without _pad, the compiler
+// would add 4 bytes of padding before size, and copyout would leak
+// whatever kernel stack was there.)
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(Stat, ino) == offset_of!(Stat, dev) + size_of::<c_int>());
+    assert!(offset_of!(Stat, ty) == offset_of!(Stat, ino) + size_of::<u32>());
+    assert!(offset_of!(Stat, nlink) == offset_of!(Stat, ty) + size_of::<c_short>());
+    assert!(offset_of!(Stat, _pad) == offset_of!(Stat, nlink) + size_of::<c_short>());
+    assert!(offset_of!(Stat, size) == offset_of!(Stat, _pad) + size_of::<[u8; 4]>());
+    assert!(size_of::<Stat>() == offset_of!(Stat, size) + size_of::<u64>());
+    assert!(size_of::<Stat>() == 24);
+};
 unsafe impl Pod for Stat {}
 
 // there should be one superblock per disk device, but we run with
-// only one device. Written once by fsinit() before any other FS use,
-// read-only afterwards.
-static mut SB: Superblock = Superblock {
-    magic: 0,
-    size: 0,
-    nblocks: 0,
-    ninodes: 0,
-    nlog: 0,
-    logstart: 0,
-    inodestart: 0,
-    bmapstart: 0,
-};
+// only one device. Set by fsinit() before any other FS use.
+static SB: Once<Superblock> = Once::new();
 
 fn sb() -> &'static Superblock {
-    unsafe { &*(&raw const SB) }
+    match SB.get() {
+        Some(sb) => sb,
+        None => kpanic(c"fs: no superblock"),
+    }
 }
 
 // Block containing inode i
-fn iblock(inum: u32) -> u32 {
-    inum / IPB as u32 + sb().inodestart
+fn iblock(inum: u32) -> BlockNo {
+    BlockNo(inum / IPB as u32 + sb().inodestart)
 }
 
 // Block of free map containing bit for block b
-fn bblock(b: u32) -> u32 {
-    b / BPB + sb().bmapstart
+fn bblock(b: u32) -> BlockNo {
+    BlockNo(b / BPB + sb().bmapstart)
+}
+
+/// The block that an address in an inode (or indirect block) names;
+/// None for 0, which means no block.
+fn block(addr: u32) -> Option<BlockNo> {
+    (addr != 0).then_some(BlockNo(addr))
 }
 
 /// The on-disk inode `inum` inside its (already read) inode block.
@@ -137,7 +170,7 @@ fn dinode(bp: &mut BufGuard, inum: u32) -> &mut Dinode {
 
 // Read the super block.
 fn readsb(dev: u32) -> Superblock {
-    let bp = BufGuard::read(dev, 1);
+    let bp = BufGuard::read(dev, BlockNo(1));
     *bp.view::<Superblock>()
 }
 
@@ -147,13 +180,13 @@ pub fn fsinit(dev: c_int) {
     if sb.magic != FSMAGIC {
         kpanic(c"invalid file system");
     }
-    unsafe { SB = sb };
+    SB.set(sb);
     initlog(dev, &sb);
     ireclaim(dev);
 }
 
 // Zero a block.
-fn bzero(dev: u32, bno: u32) {
+fn bzero(dev: u32, bno: BlockNo) {
     let mut bp = BufGuard::read(dev, bno);
     bp.data.fill(0);
     log_write(&bp);
@@ -161,39 +194,39 @@ fn bzero(dev: u32, bno: u32) {
 
 // Blocks.
 
+/// The byte and the bit mask of bit bi in a bitmap block.
+fn bit(bi: u32) -> (usize, u8) {
+    ((bi / 8) as usize, 1 << (bi % 8))
+}
+
 // Allocate a zeroed disk block.
-// returns 0 if out of disk space.
-fn balloc(dev: u32) -> u32 {
+// returns None if out of disk space.
+fn balloc(dev: u32) -> Option<BlockNo> {
     let size = sb().size;
-    let mut b = 0;
-    while b < size {
+    for b in (0..size).step_by(BPB as usize) {
         let mut bp = BufGuard::read(dev, bblock(b));
-        let mut bi = 0;
-        while bi < BPB && b + bi < size {
-            let byte = (bi / 8) as usize;
-            let m = 1u8 << (bi % 8);
-            if bp.data[byte] & m == 0 {
-                // Is block free?
-                bp.data[byte] |= m; // Mark block in use.
-                log_write(&bp);
-                drop(bp);
-                bzero(dev, b + bi);
-                return b + bi;
-            }
-            bi += 1;
+        // Is there a free block among those this bitmap block covers?
+        let free = (0..BPB.min(size - b)).find(|&bi| {
+            let (byte, m) = bit(bi);
+            bp.data[byte] & m == 0
+        });
+        if let Some(bi) = free {
+            let (byte, m) = bit(bi);
+            bp.data[byte] |= m; // Mark block in use.
+            log_write(&bp);
+            drop(bp);
+            bzero(dev, BlockNo(b + bi));
+            return Some(BlockNo(b + bi));
         }
-        b += BPB;
     }
     printk!("balloc: out of blocks\n");
-    0
+    None
 }
 
 // Free a disk block.
-fn bfree(dev: u32, b: u32) {
-    let mut bp = BufGuard::read(dev, bblock(b));
-    let bi = b % BPB;
-    let byte = (bi / 8) as usize;
-    let m = 1u8 << (bi % 8);
+fn bfree(dev: u32, b: BlockNo) {
+    let mut bp = BufGuard::read(dev, bblock(b.0));
+    let (byte, m) = bit(b.0 % BPB);
     if bp.data[byte] & m == 0 {
         kpanic(c"freeing free block");
     }
@@ -287,7 +320,7 @@ pub struct InodeData {
     // id instead, so it needs no access to the data.)
     valid_for: u64,
 
-    pub ty: c_short,
+    pub ty: FileType,
     pub major: c_short,
     pub minor: c_short,
     pub nlink: c_short,
@@ -301,7 +334,7 @@ static INODES: [SleepLock<InodeData>; NINODE] = [const {
         c"inode",
         InodeData {
             valid_for: 0,
-            ty: 0,
+            ty: FileType::File, // (like the rest, read from disk by ilock)
             major: 0,
             minor: 0,
             nlink: 0,
@@ -373,14 +406,14 @@ pub struct IGuard<R: Borrow<IRef>> {
 // Mark it as allocated by  giving it type type.
 // Returns an unlocked but allocated and referenced inode,
 // or None if there is no free inode.
-pub fn ialloc(dev: u32, ty: c_short) -> Option<IRef> {
+pub fn ialloc(dev: u32, ty: FileType) -> Option<IRef> {
     for inum in 1..sb().ninodes {
         let mut bp = BufGuard::read(dev, iblock(inum));
         let dip = dinode(&mut bp, inum);
         if dip.ty == 0 {
             // a free inode
             *dip = Dinode {
-                ty,
+                ty: ty as c_short,
                 major: 0,
                 minor: 0,
                 nlink: 0,
@@ -460,16 +493,16 @@ impl IRef {
             let mut bp = BufGuard::read(self.dev, iblock(self.inum));
             let dip = *dinode(&mut bp, self.inum);
             drop(bp);
-            g.ty = dip.ty;
+            let Some(ty) = FileType::from_disk(dip.ty) else {
+                kpanic(c"ilock: no type");
+            };
+            g.ty = ty;
             g.major = dip.major;
             g.minor = dip.minor;
             g.nlink = dip.nlink;
             g.size = dip.size;
             g.addrs = dip.addrs;
             g.valid_for = self.id;
-            if g.ty == 0 {
-                kpanic(c"ilock: no type");
-            }
         }
         LockedInode {
             g,
@@ -550,10 +583,9 @@ pub fn ireclaim(dev: c_int) {
         if orphan {
             printk!("ireclaim: orphaned inode {}\n", inum);
             let ip = iget(dev, inum);
-            begin_op();
+            let _op = begin_op();
             drop(ip.lock());
             drop(ip); // frees it
-            end_op();
         }
     }
 }
@@ -607,7 +639,7 @@ impl LockedInode {
         let (dev, inum) = (self.dev(), self.inum());
         let mut bp = BufGuard::read(dev, iblock(inum));
         *dinode(&mut bp, inum) = Dinode {
-            ty: self.ty,
+            ty: self.ty as c_short,
             major: self.major,
             minor: self.minor,
             nlink: self.nlink,
@@ -626,8 +658,8 @@ impl LockedInode {
 
     // Return the disk block address of the nth block in inode ip.
     // If there is no such block, bmap allocates one.
-    // returns 0 if out of disk space.
-    fn bmap(&mut self, bn: u32) -> u32 {
+    // returns None if out of disk space.
+    fn bmap(&mut self, bn: u32) -> Option<BlockNo> {
         let bn = bn as usize;
         let dev = self.dev();
 
@@ -638,21 +670,15 @@ impl LockedInode {
 
         if bn < NINDIRECT {
             // Load indirect block, allocating if necessary.
-            let indirect = block_or_alloc(dev, &mut self.addrs[NDIRECT]);
-            if indirect == 0 {
-                return 0;
-            }
+            let indirect = block_or_alloc(dev, &mut self.addrs[NDIRECT])?;
             let mut bp = BufGuard::read(dev, indirect);
-            let a = bp.view::<[u32; NINDIRECT]>()[bn];
-            if a == 0 {
-                let addr = balloc(dev);
-                if addr != 0 {
-                    bp.view_mut::<[u32; NINDIRECT]>()[bn] = addr;
-                    log_write(&bp);
-                }
-                return addr;
+            if let Some(b) = block(bp.view::<[u32; NINDIRECT]>()[bn]) {
+                return Some(b);
             }
-            return a;
+            let addr = balloc(dev)?;
+            bp.view_mut::<[u32; NINDIRECT]>()[bn] = addr.0;
+            log_write(&bp);
+            return Some(addr);
         }
 
         kpanic(c"bmap: out of range");
@@ -663,22 +689,22 @@ impl LockedInode {
         let dev = self.dev();
 
         for addr in &mut self.addrs[..NDIRECT] {
-            if *addr != 0 {
-                bfree(dev, *addr);
+            if let Some(b) = block(*addr) {
+                bfree(dev, b);
                 *addr = 0;
             }
         }
 
-        if self.addrs[NDIRECT] != 0 {
+        if let Some(indirect) = block(self.addrs[NDIRECT]) {
             {
-                let bp = BufGuard::read(dev, self.addrs[NDIRECT]);
+                let bp = BufGuard::read(dev, indirect);
                 for &a in bp.view::<[u32; NINDIRECT]>() {
-                    if a != 0 {
-                        bfree(dev, a);
+                    if let Some(b) = block(a) {
+                        bfree(dev, b);
                     }
                 }
             }
-            bfree(dev, self.addrs[NDIRECT]);
+            bfree(dev, indirect);
             self.addrs[NDIRECT] = 0;
         }
 
@@ -691,51 +717,47 @@ impl LockedInode {
         Stat {
             dev: self.dev() as c_int,
             ino: self.inum(),
-            ty: self.ty,
+            ty: self.ty as c_short,
             nlink: self.nlink,
+            _pad: [0; 4],
             size: self.size as u64,
         }
     }
 
-    // Read data from inode.
-    fn readi(&mut self, mut dst: Mem, off: u32, n: u32) -> c_int {
+    // Read data from inode. Returns the number of bytes read; fails
+    // only if a user dst is bad.
+    fn readi(&mut self, mut dst: Mem, off: u32, n: u32) -> Result<u32> {
         let mut off = off;
 
         let Some(end) = off.checked_add(n) else {
-            return 0;
+            return Ok(0);
         };
         if off > self.size {
-            return 0;
+            return Ok(0);
         }
         let n = if end > self.size { self.size - off } else { n };
 
         let mut tot: u32 = 0;
         while tot < n {
-            let addr = self.bmap(off / BSIZE as u32);
-            if addr == 0 {
+            let Some(addr) = self.bmap(off / BSIZE as u32) else {
                 break;
-            }
+            };
             let bp = BufGuard::read(self.dev(), addr);
             let start = off as usize % BSIZE;
             let m = (n - tot).min((BSIZE - start) as u32);
             let src = &bp.data[start..start + m as usize];
             match &mut dst {
-                Mem::User(a) => {
-                    if ffi::current().data().copyout(*a + tot as usize, src) < 0 {
-                        return -1;
-                    }
-                }
+                Mem::User(a) => ffi::current().data().copyout(*a + tot as usize, src)?,
                 Mem::Kernel(buf) => buf[tot as usize..(tot + m) as usize].copy_from_slice(src),
             }
             tot += m;
             off += m;
         }
-        tot as c_int
+        Ok(tot)
     }
 
-    /// readi() to user address dst. Returns the number of bytes read, or
-    /// -1 if dst is bad.
-    pub fn read_user(&mut self, dst: UserAddr, off: u32, n: u32) -> c_int {
+    /// readi() to user address dst. Returns the number of bytes read.
+    pub fn read_user(&mut self, dst: UserAddr, off: u32, n: u32) -> Result<u32> {
         self.readi(Mem::User(dst), off, n)
     }
 
@@ -743,7 +765,8 @@ impl LockedInode {
     /// Returns the number of bytes read.
     pub fn read(&mut self, dst: &mut [u8], off: u32) -> usize {
         let n = dst.len() as u32;
-        self.readi(Mem::Kernel(dst), off, n) as usize
+        // (Only a user dst can make readi fail.)
+        self.readi(Mem::Kernel(dst), off, n).unwrap_or(0) as usize
     }
 
     /// Read a `T` at byte offset off. Returns false if the file ends
@@ -756,28 +779,26 @@ impl LockedInode {
     // Returns the number of bytes successfully written.
     // If the return value is less than the requested n,
     // there was an error of some kind.
-    fn writei(&mut self, src: Mem, off: u32, n: u32) -> c_int {
+    // Fails if off and n are out of range.
+    fn writei(&mut self, src: Mem, off: u32, n: u32) -> Result<u32> {
         let mut off = off;
 
-        let Some(end) = off.checked_add(n) else {
-            return -1;
-        };
+        let end = off.checked_add(n).ok_or(Error)?;
         if off > self.size || end as usize > MAXFILE * BSIZE {
-            return -1;
+            return Err(Error);
         }
 
         let mut tot: u32 = 0;
         while tot < n {
-            let addr = self.bmap(off / BSIZE as u32);
-            if addr == 0 {
+            let Some(addr) = self.bmap(off / BSIZE as u32) else {
                 break;
-            }
+            };
             let mut bp = BufGuard::read(self.dev(), addr);
             let start = off as usize % BSIZE;
             let m = (n - tot).min((BSIZE - start) as u32);
             let dst = &mut bp.data[start..start + m as usize];
             let ok = match &src {
-                Mem::User(a) => ffi::current().data().copyin(dst, *a + tot as usize) >= 0,
+                Mem::User(a) => ffi::current().data().copyin(dst, *a + tot as usize).is_ok(),
                 Mem::Kernel(buf) => {
                     dst.copy_from_slice(&buf[tot as usize..(tot + m) as usize]);
                     true
@@ -802,11 +823,11 @@ impl LockedInode {
         // block to ip->addrs[].
         self.update();
 
-        tot as c_int
+        Ok(tot)
     }
 
     /// writei() from user address src.
-    pub fn write_user(&mut self, src: UserAddr, off: u32, n: u32) -> c_int {
+    pub fn write_user(&mut self, src: UserAddr, off: u32, n: u32) -> Result<u32> {
         self.writei(Mem::User(src), off, n)
     }
 
@@ -817,7 +838,7 @@ impl LockedInode {
         let bytes = bytes_of(t);
         let buf = &mut buf[..bytes.len()];
         buf.copy_from_slice(bytes);
-        self.writei(Mem::Kernel(buf), off, bytes.len() as u32) == bytes.len() as c_int
+        self.writei(Mem::Kernel(buf), off, bytes.len() as u32) == Ok(bytes.len() as u32)
     }
 
     // Directories
@@ -831,24 +852,25 @@ impl LockedInode {
         de
     }
 
+    /// The entries of this directory with their byte offsets, in order,
+    /// free ones (inum 0) included. A short read panics with `what`.
+    pub fn dirents(&mut self, what: &'static CStr) -> Dirents<'_> {
+        Dirents { dp: self, off: 0, what }
+    }
+
     // Look for a directory entry in a directory.
     // If found, return it and the byte offset of its entry.
     pub fn dirlookup(&mut self, name: &Name) -> Option<(IRef, u32)> {
-        if self.ty != T_DIR {
+        if self.ty != FileType::Dir {
             kpanic(c"dirlookup not DIR");
         }
 
-        let mut off = 0;
-        while off < self.size {
-            let de = self.read_dirent(off, c"dirlookup read");
-            if de.inum != 0 && namecmp(name, &de.name) {
-                // entry matches path element
-                return Some((iget(self.dev(), de.inum as u32), off));
-            }
-            off += DIRENT_SIZE;
-        }
-
-        None
+        let dev = self.dev();
+        let (off, de) = self
+            .dirents(c"dirlookup read")
+            .find(|(_, de)| de.inum != 0 && namecmp(name, &de.name))?;
+        // entry matches path element
+        Some((iget(dev, de.inum as u32), off))
     }
 
     // Write a new directory entry (name, inum) into the directory.
@@ -859,20 +881,35 @@ impl LockedInode {
             return false;
         }
 
-        // Look for an empty dirent.
-        let mut off = 0;
-        while off < self.size {
-            if self.read_dirent(off, c"dirlink read").inum == 0 {
-                break;
-            }
-            off += DIRENT_SIZE;
-        }
+        // Look for an empty dirent; if none, add one at the end.
+        let size = self.size;
+        let off = self.dirents(c"dirlink read").find(|(_, de)| de.inum == 0).map_or(size, |(off, _)| off);
 
         let de = Dirent {
             inum: inum as u16,
             name: *name,
         };
         self.write_pod(off, &de)
+    }
+}
+
+/// The iterator that dirents() returns.
+pub struct Dirents<'a> {
+    dp: &'a mut LockedInode,
+    off: u32,
+    what: &'static CStr,
+}
+
+impl Iterator for Dirents<'_> {
+    type Item = (u32, Dirent);
+
+    fn next(&mut self) -> Option<(u32, Dirent)> {
+        if self.off >= self.dp.size {
+            return None;
+        }
+        let off = self.off;
+        self.off += DIRENT_SIZE;
+        Some((off, self.dp.read_dirent(off, self.what)))
     }
 }
 
@@ -890,12 +927,12 @@ impl DerefMut for LockedInode {
 }
 
 /// Return `*slot`, allocating a block for it first if it is 0.
-/// Returns 0 if out of disk space.
-fn block_or_alloc(dev: u32, slot: &mut u32) -> u32 {
+/// Returns None if out of disk space.
+fn block_or_alloc(dev: u32, slot: &mut u32) -> Option<BlockNo> {
     if *slot == 0 {
-        *slot = balloc(dev);
+        *slot = balloc(dev)?.0;
     }
-    *slot
+    block(*slot)
 }
 
 /// A path element: DIRSIZ bytes, NUL-padded if shorter (as in a
@@ -977,7 +1014,7 @@ fn namex(path: &[c_char], parent: bool, name: &mut Name) -> Option<IRef> {
     while let Some(rest) = skipelem(path, name) {
         path = rest;
         let mut g = ip.lock();
-        if g.ty != T_DIR || g.nlink == 0 {
+        if g.ty != FileType::Dir || g.nlink == 0 {
             return None;
         }
         if parent && path.is_empty() {

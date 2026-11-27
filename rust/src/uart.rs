@@ -3,9 +3,10 @@
 //! Rust port of kernel/uart.c. The transmit state lives in a
 //! `SpinLock<Tx>`, so it can only be touched with the lock held.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::ptr;
 
+use crate::proc::Chan;
 use crate::ffi;
 use crate::param::UART0;
 use crate::printk::{PANICKED, PANICKING};
@@ -51,8 +52,8 @@ static TX: SpinLock<Tx> = SpinLock::new(c"uart", Tx { busy: false });
 // &TX_CHAN is the "wait channel"
 static TX_CHAN: u8 = 0;
 
-fn tx_chan() -> *mut c_void {
-    &raw const TX_CHAN as *mut c_void
+fn tx_chan() -> Chan {
+    Chan::of(&TX_CHAN)
 }
 
 fn panicking() -> bool {
@@ -98,12 +99,9 @@ pub fn uartwrite(buf: &[u8]) {
     for &c in buf {
         while tx.busy {
             // wait for a UART interrupt to set busy to false.
-            // sleep_prepare() runs with the lock held, so a wakeup
-            // between release and sleep() is not lost.
-            ffi::sleep_prepare(tx_chan());
-            drop(tx);
-            ffi::sleep();
-            tx = TX.lock();
+            // sleep_on() registers for the wakeup with the lock held, so one
+            // that comes before it sleeps is not lost.
+            tx = ffi::sleep_on(tx_chan(), tx);
         }
         write_reg(THR, c);
         tx.busy = true;

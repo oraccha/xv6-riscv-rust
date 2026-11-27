@@ -62,6 +62,16 @@ pub fn bytes_of_mut<T: Pod>(t: &mut T) -> &mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(t as *mut T as *mut u8, size_of::<T>()) }
 }
 
+/// A disk block number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlockNo(pub u32);
+
+impl core::fmt::Display for BlockNo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// The part of a buffer that belongs to its sleep-lock holder.
 #[repr(C, align(8))]
 pub struct BufData {
@@ -70,7 +80,7 @@ pub struct BufData {
     // None. data is valid for the buffer's current block iff this is
     // that block. (b->valid in the C version, which bget() clears when
     // it recycles a buffer; here bget() needs no access to the data.)
-    holds: Option<(u32, u32)>,
+    holds: Option<(u32, BlockNo)>,
 }
 
 // The buffers. bget() picks one of them by index.
@@ -89,7 +99,7 @@ struct Cache {
     // The block each buffer is assigned to. Changed only by bget(),
     // and only for an unreferenced buffer.
     dev: [u32; NBUF],
-    blockno: [u32; NBUF],
+    blockno: [BlockNo; NBUF],
     // Number of references to each buffer (BufGuards not yet dropped,
     // plus pin()s).
     refcnt: [u32; NBUF],
@@ -127,7 +137,7 @@ static CACHE: SpinLock<Cache> = SpinLock::new(
     c"bcache",
     Cache {
         dev: [0; NBUF],
-        blockno: [0; NBUF],
+        blockno: [BlockNo(0); NBUF],
         refcnt: [0; NBUF],
         lru: initial_lru(),
     },
@@ -140,7 +150,7 @@ pub fn binit() {
 // Look through buffer cache for block on device dev.
 // If not found, allocate a buffer.
 // In either case, return the buffer's index, referenced but unlocked.
-fn bget(dev: u32, blockno: u32) -> usize {
+fn bget(dev: u32, blockno: BlockNo) -> usize {
     let mut cache = CACHE.lock();
 
     // Is the block already cached?
@@ -174,14 +184,14 @@ fn bget(dev: u32, blockno: u32) -> usize {
 /// buffer's data.
 pub struct BufGuard {
     i: usize,
-    blockno: u32,
+    blockno: BlockNo,
     g: ManuallyDrop<SleepLockGuard<'static, BufData>>,
 }
 
 impl BufGuard {
     // Return a locked buf with the contents of the indicated block.
     // (bread)
-    pub fn read(dev: u32, blockno: u32) -> BufGuard {
+    pub fn read(dev: u32, blockno: BlockNo) -> BufGuard {
         let i = bget(dev, blockno);
         let mut g = BUFS[i].lock();
         if g.holds != Some((dev, blockno)) {
@@ -195,7 +205,7 @@ impl BufGuard {
         }
     }
 
-    pub fn blockno(&self) -> u32 {
+    pub fn blockno(&self) -> BlockNo {
         self.blockno
     }
 

@@ -15,11 +15,11 @@
 //!   maps at TRAPFRAME and TRAMPOLINE belong to others. Only the unsafe
 //!   map() can add a mapping that does not follow this rule.
 
-use core::ffi::c_int;
 use core::ops::{Add, AddAssign};
 use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::error::{Error, Result};
 use crate::ffi::{self, kpanic};
 use crate::kalloc::{Page, PageBox, kalloc_zeroed, kfree};
 use crate::param::{
@@ -37,6 +37,24 @@ pub const PTE_U: u64 = 1 << 4; // user can access
 
 /// A page table entry (pte_t).
 #[repr(transparent)]
+/// A physical address. The kernel maps RAM and the devices at the same
+/// virtual addresses (see kvmmake()), so a pointer to kernel memory is
+/// also the physical address of that memory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PhysAddr(pub usize);
+
+impl PhysAddr {
+    /// The physical address of the kernel memory at p.
+    pub fn of<T>(p: NonNull<T>) -> PhysAddr {
+        PhysAddr(p.as_ptr() as usize)
+    }
+
+    /// The kernel's pointer to the memory at this address.
+    fn as_ptr<T>(self) -> *mut T {
+        self.0 as *mut T
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Pte(u64);
 
@@ -44,8 +62,8 @@ impl Pte {
     pub const EMPTY: Pte = Pte(0);
 
     /// A PTE that maps physical address `pa` with `flags` (PA2PTE).
-    pub const fn new(pa: usize, flags: u64) -> Pte {
-        Pte(((pa as u64 >> 12) << 10) | flags)
+    pub const fn new(pa: PhysAddr, flags: u64) -> Pte {
+        Pte(((pa.0 as u64 >> 12) << 10) | flags)
     }
 
     pub const fn is_valid(self) -> bool {
@@ -57,8 +75,8 @@ impl Pte {
     }
 
     /// The physical address this PTE points to (PTE2PA).
-    pub const fn pa(self) -> usize {
-        ((self.0 >> 10) << 12) as usize
+    pub const fn pa(self) -> PhysAddr {
+        PhysAddr(((self.0 >> 10) << 12) as usize)
     }
 
     /// The low 10 flag bits (PTE_FLAGS).
@@ -145,10 +163,10 @@ impl PageTable {
                     return None;
                 }
                 let page = kalloc_zeroed()?;
-                *pte = Pte::new(page.as_ptr() as usize, PTE_V);
+                *pte = Pte::new(PhysAddr::of(page), PTE_V);
             }
             // The next level belongs to pt (see the top of the file).
-            pt = unsafe { &mut *(pte.pa() as *mut PageTable) };
+            pt = unsafe { &mut *pte.pa().as_ptr::<PageTable>() };
         }
         Some(&mut pt.entries[px(0, va)])
     }
@@ -166,7 +184,7 @@ impl PageTable {
                 return None;
             }
             // As in walk().
-            pt = unsafe { &*(pte.pa() as *const PageTable) };
+            pt = unsafe { &*pte.pa().as_ptr::<PageTable>() };
         }
         Some(pt.entries[px(0, va)])
     }
@@ -181,7 +199,7 @@ impl PageTable {
     // The memory mapped must stay allocated for as long as the mapping
     // can be used. In a UserPageTable, pages mapped below TRAPFRAME must
     // be kalloc()ed pages given to the table.
-    pub unsafe fn map(&mut self, va: usize, size: usize, pa: usize, perm: u64) -> bool {
+    pub unsafe fn map(&mut self, va: usize, size: usize, pa: PhysAddr, perm: u64) -> bool {
         if va % PGSIZE != 0 {
             kpanic(c"mappages: va not aligned");
         }
@@ -204,7 +222,7 @@ impl PageTable {
                 return true;
             }
             a += PGSIZE;
-            pa += PGSIZE;
+            pa = PhysAddr(pa.0 + PGSIZE);
         }
     }
 }
@@ -215,11 +233,11 @@ impl PageTable {
 /// The page must belong to a page table that the caller has borrowed
 /// for 'a (mutably, for page_mut).
 unsafe fn page<'a>(pte: Pte) -> &'a Page {
-    unsafe { &*(pte.pa() as *const Page) }
+    unsafe { &*pte.pa().as_ptr::<Page>() }
 }
 
 unsafe fn page_mut<'a>(pte: Pte) -> &'a mut Page {
-    unsafe { &mut *(pte.pa() as *mut Page) }
+    unsafe { &mut *pte.pa().as_ptr::<Page>() }
 }
 
 /*
@@ -242,23 +260,23 @@ fn kvmmake() -> &'static mut PageTable {
     // Device registers, the kernel image and RAM are there forever.
     unsafe {
         // uart registers
-        kvmmap(kpgtbl, UART0, UART0, PGSIZE, rw);
+        kvmmap(kpgtbl, UART0, PhysAddr(UART0), PGSIZE, rw);
 
         // virtio mmio disk interface
-        kvmmap(kpgtbl, VIRTIO0, VIRTIO0, PGSIZE, rw);
+        kvmmap(kpgtbl, VIRTIO0, PhysAddr(VIRTIO0), PGSIZE, rw);
 
         // PLIC
-        kvmmap(kpgtbl, PLIC, PLIC, 0x400_0000, rw);
+        kvmmap(kpgtbl, PLIC, PhysAddr(PLIC), 0x400_0000, rw);
 
         // map kernel text executable and read-only.
-        kvmmap(kpgtbl, KERNBASE, KERNBASE, etext - KERNBASE, rx);
+        kvmmap(kpgtbl, KERNBASE, PhysAddr(KERNBASE), etext - KERNBASE, rx);
 
         // map kernel data and the physical RAM we'll make use of.
-        kvmmap(kpgtbl, etext, etext, PHYSTOP - etext, rw);
+        kvmmap(kpgtbl, etext, PhysAddr(etext), PHYSTOP - etext, rw);
 
         // map the trampoline for trap entry/exit to
         // the highest virtual address in the kernel.
-        kvmmap(kpgtbl, TRAMPOLINE, trampoline, PGSIZE, rx);
+        kvmmap(kpgtbl, TRAMPOLINE, PhysAddr(trampoline), PGSIZE, rx);
     }
 
     // allocate and map a kernel stack for each process.
@@ -273,7 +291,7 @@ fn kvmmake() -> &'static mut PageTable {
 //
 // # Safety
 // As for PageTable::map: the memory must stay allocated forever.
-pub unsafe fn kvmmap(kpgtbl: &mut PageTable, va: usize, pa: usize, sz: usize, perm: u64) {
+pub unsafe fn kvmmap(kpgtbl: &mut PageTable, va: usize, pa: PhysAddr, sz: usize, perm: u64) {
     if !unsafe { kpgtbl.map(va, sz, pa, perm) } {
         kpanic(c"kvmmap");
     }
@@ -292,7 +310,8 @@ pub fn kvminithart() {
     // wait for any previous writes to the page table memory to finish.
     sfence_vma();
 
-    w_satp(KERNEL_SATP.load(Ordering::Relaxed));
+    // The kernel page table maps the kernel as it runs, forever.
+    unsafe { w_satp(KERNEL_SATP.load(Ordering::Relaxed)) };
 
     // flush stale entries from the TLB.
     sfence_vma();
@@ -311,13 +330,13 @@ impl UserPageTable {
     // # Safety
     // trapframe must be the physical address of a page that stays
     // allocated while the page table can be in use (installed in satp).
-    pub unsafe fn new(trapframe: usize) -> Option<UserPageTable> {
+    pub unsafe fn new(trapframe: PhysAddr) -> Option<UserPageTable> {
         // An empty page table. If a mapping below fails, dropping pt
         // frees it.
         let mut pt = UserPageTable {
             root: kalloc_zeroed()?.cast(),
         };
-        let trampoline = addr_of_mut!(ffi::trampoline) as usize;
+        let trampoline = PhysAddr(addr_of_mut!(ffi::trampoline) as usize);
 
         // Neither page is below TRAPFRAME, and the trampoline is part of
         // the kernel image.
@@ -359,7 +378,7 @@ impl UserPageTable {
         if va >= TRAPFRAME {
             kpanic(c"map_page");
         }
-        let pa = page.addr();
+        let pa = PhysAddr(page.addr());
         // The page is given to the table, below TRAPFRAME.
         if unsafe { self.table().map(va, PGSIZE, pa, perm) } {
             page.into_raw();
@@ -416,7 +435,7 @@ impl UserPageTable {
                 let pa = pte.pa();
                 *pte = Pte::EMPTY;
                 // A page below TRAPFRAME, which belonged to the table.
-                unsafe { kfree(NonNull::new_unchecked(pa as *mut Page)) };
+                unsafe { kfree(NonNull::new_unchecked(pa.as_ptr())) };
             }
             a += PGSIZE;
         }
@@ -509,21 +528,21 @@ impl UserPageTable {
 
     // Copy from kernel to user.
     // Copy src to virtual address dstva.
-    // Return 0 on success, -1 on error. (copyout)
-    pub fn copyout(&mut self, sz: usize, dstva: UserAddr, src: &[u8]) -> c_int {
+    // (copyout)
+    pub fn copyout(&mut self, sz: usize, dstva: UserAddr, src: &[u8]) -> Result<()> {
         let (mut dstva, mut src) = (dstva.get(), src);
 
         while !src.is_empty() {
             let va0 = pg_round_down(dstva);
             if va0 >= MAXVA {
-                return -1;
+                return Err(Error);
             }
 
-            let Some(pte) = self.user_page_or_fault(sz, va0) else { return -1 };
+            let pte = self.user_page_or_fault(sz, va0).ok_or(Error)?;
 
             // forbid copyout over read-only user text pages.
             if !pte.has(PTE_W) {
-                return -1;
+                return Err(Error);
             }
 
             let off = dstva - va0;
@@ -535,18 +554,18 @@ impl UserPageTable {
             src = &src[n..];
             dstva = va0 + PGSIZE;
         }
-        0
+        Ok(())
     }
 
     // Copy from user to kernel.
     // Copy dst.len() bytes to dst from virtual address srcva.
-    // Return 0 on success, -1 on error. (copyin)
-    pub fn copyin(&mut self, sz: usize, dst: &mut [u8], srcva: UserAddr) -> c_int {
+    // (copyin)
+    pub fn copyin(&mut self, sz: usize, dst: &mut [u8], srcva: UserAddr) -> Result<()> {
         let (mut dst, mut srcva) = (dst, srcva.get());
 
         while !dst.is_empty() {
             let va0 = pg_round_down(srcva);
-            let Some(pte) = self.user_page_or_fault(sz, va0) else { return -1 };
+            let pte = self.user_page_or_fault(sz, va0).ok_or(Error)?;
 
             let off = srcva - va0;
             let n = (PGSIZE - off).min(dst.len());
@@ -558,20 +577,20 @@ impl UserPageTable {
             dst = rest;
             srcva = va0 + PGSIZE;
         }
-        0
+        Ok(())
     }
 
     // Copy a null-terminated string from user to kernel.
     // Copy bytes to dst from virtual address srcva,
     // until a '\0', or dst is full.
-    // Return 0 on success, -1 on error. (copyinstr)
-    pub fn copyinstr(&mut self, sz: usize, dst: &mut [u8], srcva: UserAddr) -> c_int {
+    // Returns the string's length, not including the nul. (copyinstr)
+    pub fn copyinstr(&mut self, sz: usize, dst: &mut [u8], srcva: UserAddr) -> Result<usize> {
         let mut srcva = srcva.get();
         let mut got = 0;
 
         while got < dst.len() {
             let va0 = pg_round_down(srcva);
-            let Some(pte) = self.user_page_or_fault(sz, va0) else { return -1 };
+            let pte = self.user_page_or_fault(sz, va0).ok_or(Error)?;
 
             let off = srcva - va0;
             let n = (PGSIZE - off).min(dst.len() - got);
@@ -579,15 +598,15 @@ impl UserPageTable {
             let src = &unsafe { page(pte) }.0[off..off + n];
             for &c in src {
                 dst[got] = c;
-                got += 1;
                 if c == 0 {
-                    return 0;
+                    return Ok(got);
                 }
+                got += 1;
             }
 
             srcva = va0 + PGSIZE;
         }
-        -1
+        Err(Error) // no nul in dst.len() bytes
     }
 }
 
@@ -614,7 +633,7 @@ unsafe fn free_tree(pt: NonNull<PageTable>, level: usize, base: usize) {
             continue;
         }
         let va = base + (i << (PGSHIFT + 9 * level));
-        let pa = unsafe { NonNull::new_unchecked(pte.pa() as *mut Page) };
+        let pa = unsafe { NonNull::new_unchecked(pte.pa().as_ptr::<Page>()) };
         if level > 0 {
             if pte.is_leaf() {
                 kpanic(c"freewalk: leaf");

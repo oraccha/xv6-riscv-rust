@@ -9,15 +9,16 @@
 //! a `SpinLock<Table>`.
 
 use core::cell::UnsafeCell;
-use core::ffi::{c_int, c_short};
+use core::ffi::c_short;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use crate::error::{Error, Result};
 use crate::bio::{BSIZE, bytes_of};
 use crate::console::{consoleread, consolewrite};
 use crate::ffi::{self, kpanic};
 use crate::fs::IRef;
-use crate::log::{begin_op, end_op};
+use crate::log::begin_op;
 use crate::pipe::PipeEnd;
 use crate::spinlock::SpinLock;
 use crate::vm::UserAddr;
@@ -59,8 +60,8 @@ impl File {
     }
 }
 
-/// A device's read or write function: (user_addr, n) -> bytes or -1.
-pub type DevFn = fn(UserAddr, c_int) -> c_int;
+/// A device's read or write function: (user_addr, n) -> bytes.
+pub type DevFn = fn(UserAddr, usize) -> Result<usize>;
 
 /// map major device number to device functions (struct devsw).
 pub struct Devsw {
@@ -174,9 +175,8 @@ impl Drop for FileRef {
         match f.kind {
             Kind::Pipe(end) => drop(end), // pipeclose
             Kind::Inode { ip, .. } | Kind::Device { ip, .. } => {
-                begin_op();
+                let _op = begin_op();
                 drop(ip); // iput
-                end_op();
             }
         }
     }
@@ -184,83 +184,80 @@ impl Drop for FileRef {
 
 // Get metadata about file f.
 // addr is a user virtual address, pointing to a struct stat.
-pub fn filestat(f: &File, addr: UserAddr) -> c_int {
-    let Some(ip) = f.inode() else { return -1 };
+pub fn filestat(f: &File, addr: UserAddr) -> Result<()> {
+    let ip = f.inode().ok_or(Error)?;
     let st = ip.lock().stat();
-    if ffi::current().data().copyout(addr, bytes_of(&st)) < 0 {
-        return -1;
-    }
-    0
+    ffi::current().data().copyout(addr, bytes_of(&st))
 }
 
 // Read from file f.
 // addr is a user virtual address.
-pub fn fileread(f: &File, addr: UserAddr, n: c_int) -> c_int {
-    if !f.readable || n < 0 {
-        return -1;
+pub fn fileread(f: &File, addr: UserAddr, n: usize) -> Result<usize> {
+    if !f.readable {
+        return Err(Error);
     }
 
     match &f.kind {
         Kind::Pipe(end) => end.read(addr, n),
-        Kind::Device { major, .. } => match devsw(*major).and_then(|d| d.read) {
-            Some(read) => read(addr, n),
-            None => -1,
-        },
+        Kind::Device { major, .. } => {
+            let read = devsw(*major).and_then(|d| d.read).ok_or(Error)?;
+            read(addr, n)
+        }
         Kind::Inode { ip, off } => {
             // off is shared with the other processes that have f open,
             // so update it while holding the inode lock.
             let mut ip = ip.lock();
             let o = off.load(Ordering::Relaxed);
-            let r = ip.read_user(addr, o, n as u32);
-            if r > 0 {
-                off.store(o + r as u32, Ordering::Relaxed);
-            }
-            r
+            let r = ip.read_user(addr, o, n as u32)?;
+            off.store(o + r, Ordering::Relaxed);
+            Ok(r as usize)
         }
     }
 }
 
 // Write to file f.
 // addr is a user virtual address.
-pub fn filewrite(f: &File, addr: UserAddr, n: c_int) -> c_int {
-    if !f.writable || n < 0 {
-        return -1;
+pub fn filewrite(f: &File, addr: UserAddr, n: usize) -> Result<usize> {
+    if !f.writable {
+        return Err(Error);
     }
 
     match &f.kind {
         Kind::Pipe(end) => end.write(addr, n),
-        Kind::Device { major, .. } => match devsw(*major).and_then(|d| d.write) {
-            Some(write) => write(addr, n),
-            None => -1,
-        },
+        Kind::Device { major, .. } => {
+            let write = devsw(*major).and_then(|d| d.write).ok_or(Error)?;
+            write(addr, n)
+        }
         Kind::Inode { ip, off } => {
             // write a few blocks at a time to avoid exceeding
             // the maximum log transaction size, including
             // i-node, indirect block, allocation blocks,
             // and 2 blocks of slop for non-aligned writes.
-            let max = (((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE) as c_int;
+            let max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
             let mut i = 0;
             while i < n {
                 let n1 = (n - i).min(max);
 
-                begin_op();
-                // As in fileread, update off under the inode lock.
-                let mut g = ip.lock();
-                let o = off.load(Ordering::Relaxed);
-                let r = g.write_user(addr + i as usize, o, n1 as u32);
-                if r > 0 {
-                    off.store(o + r as u32, Ordering::Relaxed);
-                }
-                drop(g);
-                end_op();
+                let r = {
+                    let _op = begin_op();
+                    // As in fileread, update off under the inode lock.
+                    let mut g = ip.lock();
+                    let o = off.load(Ordering::Relaxed);
+                    let r = g.write_user(addr + i, o, n1 as u32);
+                    if let Ok(r) = r {
+                        off.store(o + r, Ordering::Relaxed);
+                    }
+                    r
+                    // iunlock(ip), then end_op
+                };
 
-                if r != n1 {
+                if r != Ok(n1 as u32) {
                     // error from writei
                     break;
                 }
-                i += r;
+                i += n1;
             }
-            if i == n { n } else { -1 }
+            if i == n { Ok(n) } else { Err(Error) }
         }
     }
 }

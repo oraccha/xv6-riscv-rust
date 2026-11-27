@@ -4,74 +4,71 @@
 
 use core::ffi::c_int;
 
+use crate::error::{Error, Result};
 use crate::ffi;
 use crate::proc::{TRAPFRAME, growproc, kexit, kfork, kkill, kwait};
 use crate::trap::{TICKS, ticks_chan};
-use crate::syscall::{ERR, arg_addr, arg_int};
+use crate::syscall::arg;
 
 const SBRK_EAGER: c_int = 1; // vm.h
 
-pub fn sys_exit() -> u64 {
-    kexit(arg_int(0)) // not reached
+pub fn sys_exit() -> Result<u64> {
+    kexit(arg(0)?) // not reached
 }
 
-pub fn sys_getpid() -> u64 {
-    ffi::current().pid() as u64
+pub fn sys_getpid() -> Result<u64> {
+    Ok(ffi::current().pid() as u64)
 }
 
-pub fn sys_fork() -> u64 {
-    kfork() as i64 as u64
+pub fn sys_fork() -> Result<u64> {
+    Ok(kfork()? as u64)
 }
 
-pub fn sys_wait() -> u64 {
-    kwait(arg_addr(0)) as i64 as u64
+pub fn sys_wait() -> Result<u64> {
+    Ok(kwait(arg(0)?)? as u64)
 }
 
-pub fn sys_sbrk() -> u64 {
-    let n = arg_int(0);
-    let t = arg_int(1);
+pub fn sys_sbrk() -> Result<u64> {
+    let n: c_int = arg(0)?;
+    let t: c_int = arg(1)?;
     let d = ffi::current().data();
     let addr = d.sz();
 
     if t == SBRK_EAGER || n < 0 {
-        if growproc(n) < 0 {
-            return ERR;
-        }
+        growproc(n)?;
     } else {
         // Lazily allocate memory for this process: increase its memory
         // size but don't allocate memory. If the processes uses the
         // memory, vmfault() will allocate it.
         match addr.checked_add(n as usize) {
             Some(end) if end <= TRAPFRAME => d.set_sz(end),
-            _ => return ERR,
+            _ => return Err(Error),
         }
     }
-    addr as u64
+    Ok(addr as u64)
 }
 
-pub fn sys_pause() -> u64 {
-    let n = arg_int(0).max(0) as u32;
+pub fn sys_pause() -> Result<u64> {
+    let n = arg::<c_int>(0)?.max(0) as u32;
 
     let mut ticks = TICKS.lock();
     let ticks0 = *ticks;
     while ticks.wrapping_sub(ticks0) < n {
         if ffi::current().killed() {
-            return ERR;
+            return Err(Error);
         }
-        ffi::sleep_prepare(ticks_chan(&ticks));
-        drop(ticks);
-        ffi::sleep();
-        ticks = TICKS.lock();
+        ticks = ffi::sleep_on(ticks_chan(&ticks), ticks);
     }
-    0
+    Ok(0)
 }
 
-pub fn sys_kill() -> u64 {
-    kkill(arg_int(0)) as i64 as u64
+pub fn sys_kill() -> Result<u64> {
+    kkill(arg(0)?)?;
+    Ok(0)
 }
 
 // return how many clock tick interrupts have occurred
 // since start.
-pub fn sys_uptime() -> u64 {
-    *TICKS.lock() as u64
+pub fn sys_uptime() -> Result<u64> {
+    Ok(*TICKS.lock() as u64)
 }

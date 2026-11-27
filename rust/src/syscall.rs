@@ -1,12 +1,15 @@
 //! System call dispatch and argument fetching.
 //!
-//! Rust port of kernel/syscall.c. The argument helpers return values
-//! (Option for the ones that can fail) instead of filling in
-//! out-parameters like the C argint/argaddr/argstr.
+//! Rust port of kernel/syscall.c. A system call reads its arguments
+//! with arg::<T>(n), where T says what the argument is (an int, a
+//! count, a user pointer, and in sysfile.rs a path, a descriptor or its
+//! file), in place of argint/argaddr/argstr/argfd and their
+//! out-parameters. Each type's Arg impl checks the user's value.
 
 use core::ffi::{c_char, c_int};
 use core::mem::size_of;
 
+use crate::error::{Error, Result};
 use crate::ffi::{self, kpanic};
 use crate::printk::Cstr;
 use crate::log::sys_sync;
@@ -38,33 +41,25 @@ pub const SYS_MKDIR: usize = 20;
 pub const SYS_CLOSE: usize = 21;
 pub const SYS_SYNC: usize = 22;
 
-/// A system call's return value for failure: -1 in the user's a0.
-pub const ERR: u64 = u64::MAX;
-
 /// Fetch the uint64 at addr from the current process.
-pub fn fetchaddr(addr: UserAddr) -> Option<u64> {
+pub fn fetchaddr(addr: UserAddr) -> Result<u64> {
     let d = ffi::current().data();
     // both tests needed, in case of overflow
     if addr.get() >= d.sz() || addr.get() + size_of::<u64>() > d.sz() {
-        return None;
+        return Err(Error);
     }
     let mut v = [0u8; size_of::<u64>()];
-    if d.copyin(&mut v, addr) != 0 {
-        return None;
-    }
-    Some(u64::from_ne_bytes(v))
+    d.copyin(&mut v, addr)?;
+    Ok(u64::from_ne_bytes(v))
 }
 
 /// Fetch the nul-terminated string at addr from the current process
 /// into buf. Returns the length of the string, not including nul.
-pub fn fetchstr(addr: UserAddr, buf: &mut [c_char]) -> Option<usize> {
-    if ffi::current().data().copyinstr(buf, addr) < 0 {
-        return None;
-    }
-    buf.iter().position(|&c| c == 0)
+pub fn fetchstr(addr: UserAddr, buf: &mut [c_char]) -> Result<usize> {
+    ffi::current().data().copyinstr(buf, addr)
 }
 
-fn argraw(n: c_int) -> u64 {
+fn argraw(n: usize) -> u64 {
     let tf = ffi::current().data().trapframe();
     match n {
         0 => tf.a0.get(),
@@ -77,26 +72,42 @@ fn argraw(n: c_int) -> u64 {
     }
 }
 
-/// The nth 32-bit system call argument.
-pub fn arg_int(n: c_int) -> c_int {
-    argraw(n) as c_int
+/// What a system call argument can be read as. The raw register value
+/// comes from the user, so from_raw() checks it.
+pub trait Arg: Sized {
+    fn from_raw(raw: u64) -> Result<Self>;
 }
 
-/// The nth system call argument as a pointer.
-/// Doesn't check for legality, since
-/// copyin/copyout will do that.
-pub fn arg_addr(n: c_int) -> UserAddr {
-    UserAddr(argraw(n) as usize)
+/// The nth system call argument, as a T.
+pub fn arg<T: Arg>(n: usize) -> Result<T> {
+    T::from_raw(argraw(n))
 }
 
-/// The nth system call argument as a null-terminated string, copied
-/// into buf. Returns the string length (not including nul), or None
-/// on error.
-pub fn arg_str(n: c_int, buf: &mut [c_char]) -> Option<usize> {
-    fetchstr(arg_addr(n), buf)
+/// A 32-bit int. (argint)
+impl Arg for c_int {
+    fn from_raw(raw: u64) -> Result<c_int> {
+        Ok(raw as c_int)
+    }
 }
 
-type Syscall = fn() -> u64;
+/// A byte count: an int, which must not be negative.
+impl Arg for usize {
+    fn from_raw(raw: u64) -> Result<usize> {
+        usize::try_from(raw as c_int).map_err(|_| Error)
+    }
+}
+
+/// A pointer. Doesn't check for legality, since
+/// copyin/copyout will do that. (argaddr)
+impl Arg for UserAddr {
+    fn from_raw(raw: u64) -> Result<UserAddr> {
+        Ok(UserAddr(raw as usize))
+    }
+}
+
+/// A system call: it returns the value for the user's a0, or fails,
+/// which the user sees as -1.
+type Syscall = fn() -> Result<u64>;
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -139,8 +150,8 @@ pub fn syscall() {
         _ => {
             let name = p.name();
             printk!("{} {}: unknown sys call {}\n", p.pid(), Cstr(name.as_ptr() as *const c_char), num);
-            ERR
+            Err(Error)
         }
     };
-    tf.a0.set(r);
+    tf.a0.set(r.unwrap_or(u64::MAX)); // (-1)
 }

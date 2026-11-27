@@ -6,15 +6,16 @@
 //! frees it when dropped unless it is handed to the process, replacing
 //! the C version's `goto bad` cleanup.
 
-use core::ffi::{CStr, c_int};
+use core::ffi::CStr;
 use core::mem::size_of;
 
+use crate::error::{Error, Result};
 use crate::ffi::{self, kpanic};
 use crate::bio::{Pod, bytes_of, zeroed};
 use crate::fs::{LockedInode, namei};
-use crate::log::{begin_op, end_op};
+use crate::log::begin_op;
 use crate::param::{PGSIZE, pg_round_up};
-use crate::vm::{PTE_W, PTE_X, UserAddr, UserPageTable};
+use crate::vm::{PTE_W, PTE_X, PhysAddr, UserAddr, UserPageTable};
 
 const MAXARG: usize = 32; // max exec arguments (param.h)
 const USERSTACK: usize = 1; // user stack pages (param.h)
@@ -121,14 +122,14 @@ impl NewImage {
 
     /// Copy src to user address va of the image.
     fn copyout(&mut self, va: usize, src: &[u8]) -> bool {
-        self.pt.copyout(self.sz, UserAddr(va), src) == 0
+        self.pt.copyout(self.sz, UserAddr(va), src).is_ok()
     }
 }
 
 /// Read the ELF executable from the locked inode ip into a new address
 /// space using the trapframe at physical address trapframe. Returns the
 /// image and the entry point.
-fn load(ip: &mut LockedInode, trapframe: usize) -> Option<(NewImage, u64)> {
+fn load(ip: &mut LockedInode, trapframe: PhysAddr) -> Option<(NewImage, u64)> {
     // Read the ELF header.
     let mut elf: ElfHdr = zeroed();
     if !ip.read_pod(0, &mut elf) {
@@ -214,38 +215,33 @@ fn push_args(img: &mut NewImage, argv: &[&CStr]) -> Option<(usize, usize)> {
 //
 // the implementation of the exec() system call
 //
-pub fn kexec(path: &CStr, argv: &[&CStr]) -> c_int {
+// Returns argc.
+pub fn kexec(path: &CStr, argv: &[&CStr]) -> Result<usize> {
     let p = ffi::current();
     let d = p.data();
 
-    begin_op();
+    let loaded = {
+        let _op = begin_op();
 
-    // Open the executable file.
-    let Some(ip) = namei(path.to_bytes()) else {
-        end_op();
-        return -1;
+        // Open the executable file.
+        let ip = namei(path.to_bytes()).ok_or(Error)?;
+        load(&mut ip.lock(), d.trapframe_pa())
+        // iput(ip), then end_op
     };
-    let loaded = load(&mut ip.lock(), d.trapframe_ptr() as usize);
-    drop(ip); // iput
-    end_op();
 
-    // From here on, any `return -1` drops img, freeing the new image.
-    let Some((mut img, entry)) = loaded else {
-        return -1;
-    };
+    // From here on, an error return drops img, freeing the new image.
+    let (mut img, entry) = loaded.ok_or(Error)?;
 
     // Allocate some pages at the next page boundary.
     // Make the first inaccessible as a stack guard.
     // Use the rest as the user stack.
     img.sz = pg_round_up(img.sz);
     if !img.grow(img.sz + (USERSTACK + 1) * PGSIZE, PTE_W) {
-        return -1;
+        return Err(Error);
     }
     img.pt.clear_user(img.sz - (USERSTACK + 1) * PGSIZE);
 
-    let Some((argc, sp)) = push_args(&mut img, argv) else {
-        return -1;
-    };
+    let (argc, sp) = push_args(&mut img, argv).ok_or(Error)?;
 
     let tf = d.trapframe();
 
@@ -265,5 +261,5 @@ pub fn kexec(path: &CStr, argv: &[&CStr]) -> c_int {
     tf.sp.set(sp as u64); // initial stack pointer
     drop(old); // frees the old image
 
-    argc as c_int // this ends up in a0, the first argument to main(argc, argv)
+    Ok(argc) // this ends up in a0, the first argument to main(argc, argv)
 }

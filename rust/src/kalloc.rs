@@ -4,12 +4,16 @@
 //!
 //! Rust port of kernel/kalloc.c. kalloc() returns a `NonNull<Page>`
 //! (None when out of memory) and kfree() is an unsafe fn, since the
-//! caller promises that nothing uses the page afterwards. A `PageBox`
-//! owns a page and frees it when dropped.
+//! caller promises that nothing uses the page afterwards. A
+//! `PageBox<T>` owns a page holding a T, and a `PageRc<T>` shares one;
+//! both free the page when the last owner is dropped, so code that
+//! uses them frees nothing by hand.
 
-use core::mem::ManuallyDrop;
+use core::marker::PhantomData;
+use core::mem::{ManuallyDrop, align_of, size_of};
 use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull, addr_of_mut};
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use crate::ffi::{self, kpanic};
 use crate::param::{PGSIZE, PHYSTOP, pg_round_up};
@@ -100,18 +104,38 @@ pub fn kalloc_zeroed() -> Option<NonNull<Page>> {
     alloc(0)
 }
 
-/// An allocated page, freed when dropped.
-pub struct PageBox {
-    page: NonNull<Page>,
+/// An allocated page holding a T (by default, just the bytes of a
+/// Page). When dropped, it drops the T and frees the page.
+pub struct PageBox<T = Page> {
+    page: NonNull<T>,
+    _owns: PhantomData<T>,
 }
 
-impl PageBox {
+// Like a Box<T>.
+unsafe impl<T: Send> Send for PageBox<T> {}
+unsafe impl<T: Sync> Sync for PageBox<T> {}
+
+impl PageBox<Page> {
+    /// A page filled with junk.
     pub fn new() -> Option<PageBox> {
-        kalloc().map(|page| PageBox { page })
+        kalloc().map(|page| PageBox { page, _owns: PhantomData })
     }
 
     pub fn zeroed() -> Option<PageBox> {
-        kalloc_zeroed().map(|page| PageBox { page })
+        kalloc_zeroed().map(|page| PageBox { page, _owns: PhantomData })
+    }
+}
+
+impl<T> PageBox<T> {
+    const FITS: () = assert!(size_of::<T>() <= PGSIZE && align_of::<T>() <= PGSIZE);
+
+    /// A page holding value.
+    pub fn new_with(value: T) -> Option<PageBox<T>> {
+        let () = Self::FITS;
+        let page = kalloc()?.cast::<T>();
+        // A fresh page, big and aligned enough for a T (checked above).
+        unsafe { page.write(value) };
+        Some(PageBox { page, _owns: PhantomData })
     }
 
     /// The page's physical address.
@@ -119,29 +143,96 @@ impl PageBox {
         self.page.as_ptr() as usize
     }
 
-    /// Give up ownership without freeing the page.
-    pub fn into_raw(self) -> NonNull<Page> {
+    /// Give up ownership without dropping the T or freeing the page.
+    pub fn into_raw(self) -> NonNull<T> {
         ManuallyDrop::new(self).page
+    }
+
+    /// Take back ownership of what into_raw() gave up.
+    ///
+    /// # Safety
+    /// page must come from into_raw(), and nothing else may own it.
+    pub unsafe fn from_raw(page: NonNull<T>) -> PageBox<T> {
+        PageBox { page, _owns: PhantomData }
     }
 }
 
 // A PageBox is the only reference to its page.
-impl Deref for PageBox {
-    type Target = Page;
-    fn deref(&self) -> &Page {
+impl<T> Deref for PageBox<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
         unsafe { self.page.as_ref() }
     }
 }
 
-impl DerefMut for PageBox {
-    fn deref_mut(&mut self) -> &mut Page {
+impl<T> DerefMut for PageBox<T> {
+    fn deref_mut(&mut self) -> &mut T {
         unsafe { self.page.as_mut() }
     }
 }
 
-impl Drop for PageBox {
+impl<T> Drop for PageBox<T> {
     fn drop(&mut self) {
-        // The page came from kalloc() and this was its only reference.
-        unsafe { kfree(self.page) };
+        // The page came from kalloc() and holds a T, and this was the
+        // only reference to it.
+        unsafe {
+            ptr::drop_in_place(self.page.as_ptr());
+            kfree(self.page.cast());
+        }
+    }
+}
+
+/// A page holding a T that several owners share (an Arc in a page).
+/// Cloning adds an owner; when the last one is dropped, so are the T
+/// and the page.
+pub struct PageRc<T> {
+    inner: NonNull<RcInner<T>>,
+    _owns: PhantomData<RcInner<T>>,
+}
+
+struct RcInner<T> {
+    owners: AtomicUsize,
+    value: T,
+}
+
+// Like an Arc<T>.
+unsafe impl<T: Send + Sync> Send for PageRc<T> {}
+unsafe impl<T: Send + Sync> Sync for PageRc<T> {}
+
+impl<T> PageRc<T> {
+    pub fn new(value: T) -> Option<PageRc<T>> {
+        let b = PageBox::new_with(RcInner { owners: AtomicUsize::new(1), value })?;
+        Some(PageRc { inner: b.into_raw(), _owns: PhantomData })
+    }
+
+    fn inner(&self) -> &RcInner<T> {
+        // The page stays allocated while it has an owner, such as self.
+        unsafe { self.inner.as_ref() }
+    }
+}
+
+impl<T> Clone for PageRc<T> {
+    fn clone(&self) -> PageRc<T> {
+        self.inner().owners.fetch_add(1, Ordering::Relaxed);
+        PageRc { inner: self.inner, _owns: PhantomData }
+    }
+}
+
+impl<T> Deref for PageRc<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T> Drop for PageRc<T> {
+    fn drop(&mut self) {
+        if self.inner().owners.fetch_sub(1, Ordering::Release) != 1 {
+            return;
+        }
+        // The last owner: every other owner's use of the T comes before.
+        fence(Ordering::Acquire);
+        // The page came from PageBox::into_raw(), and no owner is left.
+        drop(unsafe { PageBox::from_raw(self.inner) });
     }
 }
