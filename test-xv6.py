@@ -128,10 +128,16 @@ class QEMU(object):
             if self.match(*regexps, exit=False):
                 return
 
-def crash_log():
+# logstress must be killed while it is still writing, or the log is
+# empty and there is nothing to recover. How long it writes depends on
+# the machine (a second or two to a few seconds), so the attempts kill it
+# at different times after it starts.
+CRASH_DELAYS = [0.5, 1, 1.5, 2, 2.5]
+
+def crash_log(attempt):
     q = QEMU(True)
     q.cmd("logstress f0 f1 f2 f3 f4 f5\n")
-    time.sleep(2)
+    time.sleep(CRASH_DELAYS[attempt % len(CRASH_DELAYS)])
     q.crash()
     q.stop()
 
@@ -168,7 +174,7 @@ def recover_orphan():
 def test_log():
     print("Test recovery of log")
     for i in range(20):
-        crash_log()
+        crash_log(i)
         ok = recover_log()
         if ok:
             print("OK")
