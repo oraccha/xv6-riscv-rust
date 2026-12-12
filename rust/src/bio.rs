@@ -28,8 +28,8 @@ use crate::sleeplock::{SleepLock, SleepLockGuard};
 use crate::spinlock::SpinLock;
 use crate::virtio_disk::virtio_disk_rw;
 
-pub const BSIZE: usize = 1024; // block size (fs.h)
-const MAXOPBLOCKS: usize = 10; // max # of blocks any FS op writes (param.h)
+pub use fs_layout::BSIZE; // block size
+use fs_layout::MAXOPBLOCKS;
 pub const NBUF: usize = MAXOPBLOCKS * 3; // size of disk block cache (param.h)
 
 /// Plain-old-data types that may be read from and written to a block's

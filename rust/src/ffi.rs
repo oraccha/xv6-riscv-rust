@@ -3,19 +3,8 @@
 //! functions while the port was in progress.
 
 
-/// struct superblock (kernel/fs.h): the on-disk superblock.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Superblock {
-    pub magic: u32,      // Must be FSMAGIC
-    pub size: u32,       // Size of file system image (blocks)
-    pub nblocks: u32,    // Number of data blocks
-    pub ninodes: u32,    // Number of inodes.
-    pub nlog: u32,       // Number of log blocks
-    pub logstart: u32,   // Block number of first log block
-    pub inodestart: u32, // Block number of first inode block
-    pub bmapstart: u32,  // Block number of first free map block
-}
+/// struct superblock: the on-disk superblock (see fs_layout).
+pub use fs_layout::Superblock;
 
 // Plain data: u32s only.
 unsafe impl crate::bio::Pod for Superblock {}

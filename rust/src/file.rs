@@ -25,7 +25,7 @@ use crate::vm::UserAddr;
 
 const NFILE: usize = 100; // open files per system (param.h)
 const NDEV: usize = 10; // maximum major device number (param.h)
-const MAXOPBLOCKS: usize = 10; // max # of blocks any FS op writes (param.h)
+use fs_layout::MAXOPBLOCKS;
 pub const CONSOLE: usize = 1; // major device number of the console (file.h)
 
 /// What an open file reads and writes (FD_PIPE, FD_INODE, FD_DEVICE).

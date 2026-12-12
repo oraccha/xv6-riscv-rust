@@ -29,23 +29,20 @@ use crate::sleeplock::{SleepLock, SleepLockGuard};
 use crate::spinlock::SpinLock;
 use crate::vm::UserAddr;
 
-// fs.h / param.h / stat.h
-const ROOTINO: u32 = 1; // root i-number
-const ROOTDEV: u32 = 1; // device number of file system root disk
-const FSMAGIC: u32 = 0x1020_3040;
-const NDIRECT: usize = 12;
-const NINDIRECT: usize = BSIZE / size_of::<u32>();
-const MAXFILE: usize = NDIRECT + NINDIRECT;
-const NINODE: usize = 50; // maximum number of active i-nodes
-pub const DIRSIZ: usize = 14;
+// The on-disk format (fs.h) is in fs_layout, shared with mkfs.
+pub use fs_layout::{DIRSIZ, Dirent};
+use fs_layout::{BPB, Dinode, FSMAGIC, IPB, MAXFILE, NDIRECT, NINDIRECT, ROOTINO, T_DEVICE, T_DIR, T_FILE};
+
+const ROOTDEV: u32 = 1; // device number of file system root disk (param.h)
+const NINODE: usize = 50; // maximum number of active i-nodes (param.h)
 
 /// What an inode is (T_DIR, T_FILE and T_DEVICE in stat.h). On disk and
 /// in struct stat it is a short, with 0 for a free inode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileType {
-    Dir = 1,    // Directory
-    File = 2,   // File
-    Device = 3, // Device
+    Dir = T_DIR as isize,       // Directory
+    File = T_FILE as isize,     // File
+    Device = T_DEVICE as isize, // Device
 }
 
 impl FileType {
@@ -53,9 +50,9 @@ impl FileType {
     /// or not a type.
     fn from_disk(ty: c_short) -> Option<FileType> {
         match ty {
-            1 => Some(FileType::Dir),
-            2 => Some(FileType::File),
-            3 => Some(FileType::Device),
+            T_DIR => Some(FileType::Dir),
+            T_FILE => Some(FileType::File),
+            T_DEVICE => Some(FileType::Device),
             _ => None,
         }
     }
@@ -63,51 +60,13 @@ impl FileType {
 
 pub const NLINK_MAX: c_short = 32767; // nlink is a short; refuse links past its maximum
 
-/// On-disk inode structure (struct dinode)
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Dinode {
-    ty: c_short,              // File type
-    major: c_short,           // Major device number (T_DEVICE only)
-    minor: c_short,           // Minor device number (T_DEVICE only)
-    nlink: c_short,           // Number of links to inode in file system
-    size: u32,                // Size of file (bytes)
-    addrs: [u32; NDIRECT + 1], // Data block addresses
-}
-
-const _: () = assert!(size_of::<Dinode>() == 64);
-
-// Plain data with no padding (checked by the size above).
+// Plain data with no padding (checked in fs_layout).
 unsafe impl Pod for Dinode {}
 
-// Inodes per block.
-const IPB: usize = BSIZE / size_of::<Dinode>();
-
-// Bitmap bits per block
-const BPB: u32 = (BSIZE * 8) as u32;
-
-/// Directory is a file containing a sequence of dirent structures.
-/// The name field may have DIRSIZ characters and not end in a NUL
-/// character.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Dirent {
-    pub inum: u16,
-    pub name: [c_char; DIRSIZ],
-}
-
-impl Dirent {
-    pub const EMPTY: Dirent = Dirent {
-        inum: 0,
-        name: [0; DIRSIZ],
-    };
-}
-
-// u16 and bytes, with no padding (checked by the size below).
+// u16 and bytes, with no padding (checked in fs_layout).
 unsafe impl Pod for Dirent {}
 
-pub const DIRENT_SIZE: u32 = size_of::<Dirent>() as u32;
-const _: () = assert!(DIRENT_SIZE == 16);
+pub const DIRENT_SIZE: u32 = fs_layout::DIRENT_SIZE as u32;
 
 /// struct stat (kernel/stat.h)
 #[repr(C)]

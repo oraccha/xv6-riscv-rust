@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "fs_layout"
+version = "0.1.0"
+
+[[package]]
 name = "kernel_rs"
 version = "0.1.0"
+dependencies = [
+ "fs_layout",
+]

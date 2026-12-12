@@ -12,3 +12,4 @@ _*
 TAGS
 /rust/target
 /rust/user/target
+/mkfs/target

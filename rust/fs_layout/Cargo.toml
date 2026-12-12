@@ -1,0 +1,7 @@
+[package]
+name = "fs_layout"
+version = "0.1.0"
+edition = "2024"
+description = "The xv6 on-disk file system format, shared by the kernel and mkfs"
+
+[dependencies]

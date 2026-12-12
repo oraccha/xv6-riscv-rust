@@ -119,8 +119,12 @@ $(addprefix $U/_,$(RUPROGS)): $U/_%: rust-user
 	$(OBJDUMP) -S $(RUSTUSER)/$* > $U/$*.asm
 	$(OBJDUMP) -t $(RUSTUSER)/$* | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/$*.sym
 
-mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
-	gcc -Wno-unknown-attributes -I. -o mkfs/mkfs mkfs/mkfs.c
+# mkfs runs on the build machine; it is in Rust too (mkfs/), and shares
+# the on-disk format with the kernel (rust/fs_layout/). The binary is
+# copied only when it changed, so fs.img is not remade for nothing.
+mkfs/mkfs: FORCE
+	cd mkfs && $(CARGO) build --release
+	cmp -s mkfs/target/release/mkfs mkfs/mkfs || cp mkfs/target/release/mkfs mkfs/mkfs
 
 # Prevent deletion of intermediate files, e.g. cat.o, after first build, so
 # that disk image changes after first build are persistent until clean.  More
@@ -147,6 +151,7 @@ clean:
 	$(UPROGS)
 	cd rust && $(CARGO) clean
 	cd rust/user && $(CARGO) clean
+	cd mkfs && $(CARGO) clean
 
 # try to generate a unique GDB port
 GDBPORT = $(shell expr `id -u` % 5000 + 25000)

@@ -5,6 +5,10 @@ edition = "2024"
 # The kernel is only the static library; never treat src/*.rs as binaries.
 autobins = false
 
+[dependencies]
+# The on-disk format, shared with mkfs.
+fs_layout = { path = "fs_layout" }
+
 [lib]
 crate-type = ["staticlib"]
 path = "src/lib.rs"

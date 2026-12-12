@@ -1,0 +1,11 @@
+[package]
+name = "mkfs"
+version = "0.1.0"
+edition = "2024"
+description = "Make an xv6 file system image (runs on the build machine)"
+
+[dependencies]
+fs_layout = { path = "../rust/fs_layout" }
+
+[profile.release]
+debug = false

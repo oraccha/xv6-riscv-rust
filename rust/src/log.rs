@@ -40,8 +40,7 @@ use crate::error::Result;
 use crate::ffi::{self, Superblock, kpanic};
 use crate::spinlock::SpinLock;
 
-const MAXOPBLOCKS: usize = 10; // max # of blocks any FS op writes (param.h)
-const LOGBLOCKS: usize = MAXOPBLOCKS * 3; // max data blocks in on-disk log (param.h)
+use fs_layout::{LOGBLOCKS, MAXOPBLOCKS};
 
 /// Contents of the header block, used for both the on-disk header block
 /// and to keep track in memory of logged block# before commit.
