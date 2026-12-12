@@ -1,3 +1,41 @@
+XV6-RISCV-RUST: XV6, OXIDIZED
+
+This is a fork of MIT's xv6-riscv in which the kernel and the user
+programs are rewritten in Rust. In the Rust community, rewriting
+existing code in Rust is called "oxidizing" it; this is xv6, oxidized.
+
+The port was done one C file at a time: each step replaced a file with
+its Rust version and kept the kernel booting and usertests passing. Then
+the code was reworked so that Rust's types carry what xv6 leaves to
+comments and convention: locks that own the data they protect, RAII
+guards for inodes, open files and file-system operations, owned page
+tables and pages, and Result for fallible calls.
+
+What is where:
+
+- rust/src: the kernel. No C is left; only four assembly files remain
+  in kernel/ (entry.S, swtch.S, trampoline.S, kernelvec.S), with the
+  headers they and the tests use.
+- rust/fs_layout: the on-disk file system format, shared by the kernel
+  and mkfs, so the image mkfs writes is the one the kernel reads.
+- mkfs: mkfs, in Rust; it runs on the build machine and makes fs.img.
+- rust/user: the user programs and their library (see its README.md).
+  The tests stay in C (user/usertests.c), so that the same test
+  program runs on both the C and the Rust kernel.
+- The original C version is upstream xv6-riscv; the port starts from
+  its commit fa2ddcb, and the riscv branch of this repository follows
+  upstream.
+
+Building: in addition to the RISC-V tool chain and QEMU below, you need
+Rust (stable) with the riscv64gc-unknown-none-elf target:
+
+  rustup target add riscv64gc-unknown-none-elf
+  make qemu
+
+The rest of this file is the original xv6 README.
+
+------------------------------------------------------------------------
+
 xv6 is a re-implementation of Dennis Ritchie's and Ken Thompson's Unix
 Version 6 (v6).  xv6 loosely follows the structure and style of v6,
 but is implemented for a modern RISC-V multiprocessor using ANSI C.
