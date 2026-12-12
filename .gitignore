@@ -11,3 +11,4 @@ _*
 .gdbinit
 TAGS
 /rust/target
+/rust/user/target

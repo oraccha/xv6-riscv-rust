@@ -103,11 +103,21 @@ $U/usys.S : $U/usys.pl
 $U/usys.o : $U/usys.S
 	$(CC) $(CFLAGS) -c -o $U/usys.o $U/usys.S
 
-$U/_forktest: $U/forktest.o $(ULIB)
-	# forktest has less library code linked in - needs to be small
-	# in order to be able to max out the proc table.
-	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $U/_forktest $U/forktest.o $U/ulib.o $U/usys.o
-	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
+# The user programs other than the tests are in Rust (rust/user/), as
+# one crate with a binary per program (the C versions are upstream).
+# Each binary goes into fs.img without its debug information; the .asm
+# listing is made from the full one.
+RUSTUSER = rust/user/target/riscv64gc-unknown-none-elf/release
+RUPROGS = cat echo forktest grep init kill ln ls mkdir rm sh stressfs grind wc \
+	zombie logstress forphan dorphan sync
+
+rust-user: FORCE
+	cd rust/user && $(CARGO) build --release
+
+$(addprefix $U/_,$(RUPROGS)): $U/_%: rust-user
+	$(OBJCOPY) --strip-debug $(RUSTUSER)/$* $@
+	$(OBJDUMP) -S $(RUSTUSER)/$* > $U/$*.asm
+	$(OBJDUMP) -t $(RUSTUSER)/$* | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/$*.sym
 
 mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 	gcc -Wno-unknown-attributes -I. -o mkfs/mkfs mkfs/mkfs.c
@@ -118,27 +128,10 @@ mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 # http://www.gnu.org/software/make/manual/html_node/Chained-Rules.html
 .PRECIOUS: %.o
 
+# C: the tests.
 UPROGS=\
-	$U/_cat\
-	$U/_echo\
-	$U/_forktest\
-	$U/_grep\
-	$U/_init\
-	$U/_kill\
-	$U/_ln\
-	$U/_ls\
-	$U/_mkdir\
-	$U/_rm\
-	$U/_sh\
-	$U/_stressfs\
 	$U/_usertests\
-	$U/_grind\
-	$U/_wc\
-	$U/_zombie\
-	$U/_logstress\
-	$U/_forphan\
-	$U/_dorphan\
-	$U/_sync\
+	$(addprefix $U/_,$(RUPROGS))\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
@@ -153,6 +146,7 @@ clean:
         $U/usys.S \
 	$(UPROGS)
 	cd rust && $(CARGO) clean
+	cd rust/user && $(CARGO) clean
 
 # try to generate a unique GDB port
 GDBPORT = $(shell expr `id -u` % 5000 + 25000)

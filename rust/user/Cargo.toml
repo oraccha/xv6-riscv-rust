@@ -1,0 +1,19 @@
+[package]
+name = "xv6_user"
+version = "0.1.0"
+edition = "2024"
+
+# src/lib.rs is the user library (ulib, usys, printf, umalloc);
+# src/bin/*.rs are the programs, one binary each.
+[lib]
+path = "src/lib.rs"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+lto = true
+codegen-units = 1
