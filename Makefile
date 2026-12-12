@@ -71,13 +71,19 @@ LDFLAGS = -z max-page-size=4096
 # Rust parts of the kernel (rust/), built as a static library.
 # All of the kernel's C code is now implemented in rust/src/; only the
 # assembly files above remain.
+#
+# make runs cargo only when a Rust source changed, as it runs gcc only
+# when a C source did, so an up-to-date "make qemu" starts at once (the
+# crash tests rely on that) and does not remake fs.img.
 CARGO = cargo
 RUSTLIB = rust/target/riscv64gc-unknown-none-elf/release/libkernel_rs.a
+FS_LAYOUT = rust/fs_layout/Cargo.toml $(wildcard rust/fs_layout/src/*.rs)
+RUST_SRCS = rust/Cargo.toml rust/Cargo.lock rust/.cargo/config.toml \
+	$(wildcard rust/src/*.rs) $(FS_LAYOUT)
 
-$(RUSTLIB): FORCE
+$(RUSTLIB): $(RUST_SRCS)
 	cd rust && $(CARGO) build --release
-
-FORCE:
+	touch $@
 
 $K/kernel: $(OBJS) $(RUSTLIB) $K/kernel.ld
 	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS) $(RUSTLIB)
@@ -111,26 +117,25 @@ RUSTUSER = rust/user/target/riscv64gc-unknown-none-elf/release
 RUPROGS = cat echo forktest grep init kill ln ls mkdir rm sh stressfs grind wc \
 	zombie logstress forphan dorphan sync
 
-rust-user: FORCE
-	cd rust/user && $(CARGO) build --release
+RUSTUSER_SRCS = rust/user/Cargo.toml rust/user/Cargo.lock rust/user/build.rs \
+	rust/.cargo/config.toml $U/user.ld \
+	$(wildcard rust/user/src/*.rs rust/user/src/bin/*.rs)
+RUSTUSER_BUILT = rust/user/target/.built
 
-# A binary replaces the one in user/ only when it changed: cargo runs on
-# every make, and remaking fs.img for nothing would wipe the disk that
-# "make qemu" boots (the crash tests reboot on the crashed disk).
-$(addprefix $U/_,$(RUPROGS)): $U/_%: rust-user
-	$(OBJCOPY) --strip-debug $(RUSTUSER)/$* $@.new
-	if cmp -s $@.new $@; then rm $@.new; else \
-	  mv $@.new $@ && \
-	  $(OBJDUMP) -S $(RUSTUSER)/$* > $U/$*.asm && \
-	  $(OBJDUMP) -t $(RUSTUSER)/$* | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/$*.sym; \
-	fi
+$(RUSTUSER_BUILT): $(RUSTUSER_SRCS)
+	cd rust/user && $(CARGO) build --release
+	touch $@
+
+$(addprefix $U/_,$(RUPROGS)): $U/_%: $(RUSTUSER_BUILT)
+	$(OBJCOPY) --strip-debug $(RUSTUSER)/$* $@
+	$(OBJDUMP) -S $(RUSTUSER)/$* > $U/$*.asm
+	$(OBJDUMP) -t $(RUSTUSER)/$* | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/$*.sym
 
 # mkfs runs on the build machine; it is in Rust too (mkfs/), and shares
-# the on-disk format with the kernel (rust/fs_layout/). The binary is
-# copied only when it changed, so fs.img is not remade for nothing.
-mkfs/mkfs: FORCE
+# the on-disk format with the kernel (rust/fs_layout/).
+mkfs/mkfs: mkfs/Cargo.toml mkfs/Cargo.lock $(wildcard mkfs/src/*.rs) $(FS_LAYOUT)
 	cd mkfs && $(CARGO) build --release
-	cmp -s mkfs/target/release/mkfs mkfs/mkfs || cp mkfs/target/release/mkfs mkfs/mkfs
+	cp mkfs/target/release/mkfs mkfs/mkfs
 
 # Prevent deletion of intermediate files, e.g. cat.o, after first build, so
 # that disk image changes after first build are persistent until clean.  More
