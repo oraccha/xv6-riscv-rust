@@ -114,10 +114,16 @@ RUPROGS = cat echo forktest grep init kill ln ls mkdir rm sh stressfs grind wc \
 rust-user: FORCE
 	cd rust/user && $(CARGO) build --release
 
+# A binary replaces the one in user/ only when it changed: cargo runs on
+# every make, and remaking fs.img for nothing would wipe the disk that
+# "make qemu" boots (the crash tests reboot on the crashed disk).
 $(addprefix $U/_,$(RUPROGS)): $U/_%: rust-user
-	$(OBJCOPY) --strip-debug $(RUSTUSER)/$* $@
-	$(OBJDUMP) -S $(RUSTUSER)/$* > $U/$*.asm
-	$(OBJDUMP) -t $(RUSTUSER)/$* | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/$*.sym
+	$(OBJCOPY) --strip-debug $(RUSTUSER)/$* $@.new
+	if cmp -s $@.new $@; then rm $@.new; else \
+	  mv $@.new $@ && \
+	  $(OBJDUMP) -S $(RUSTUSER)/$* > $U/$*.asm && \
+	  $(OBJDUMP) -t $(RUSTUSER)/$* | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/$*.sym; \
+	fi
 
 # mkfs runs on the build machine; it is in Rust too (mkfs/), and shares
 # the on-disk format with the kernel (rust/fs_layout/). The binary is
