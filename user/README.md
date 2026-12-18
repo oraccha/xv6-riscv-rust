@@ -1,4 +1,4 @@
-# rust/user: the xv6 user programs in Rust
+# user: the xv6 user programs in Rust
 
 Every user program but the tests is here, in one crate. `make` builds it
 and puts the binaries into fs.img in place of the C ones (see `RUPROGS`

@@ -15,17 +15,19 @@ tables and pages, and `Result` for fallible calls.
 
 ## What is where
 
-- `rust/src`: the kernel. No C is left; only four assembly files remain
-  in `kernel/` (`entry.S`, `swtch.S`, `trampoline.S`, `kernelvec.S`),
-  with the headers they and the tests use.
-- `rust/fs_layout`: the on-disk file system format, shared by the kernel
+- `kernel/`: the kernel, a Rust crate whose sources are in
+  `kernel/src/` (`kernel/proc.c` became `kernel/src/proc.rs`, and so
+  on). No C is left; only the four assembly files (`entry.S`,
+  `swtch.S`, `trampoline.S`, `kernelvec.S`), the linker script and the
+  headers they and the tests use remain beside it.
+- `fs_layout/`: the on-disk file system format, shared by the kernel
   and mkfs, so the image mkfs writes is the one the kernel reads.
-- `mkfs`: mkfs, in Rust; it runs on the build machine and makes
+- `mkfs/`: mkfs, in Rust; it runs on the build machine and makes
   `fs.img`.
-- `rust/user`: the user programs and their library (see its
-  [README.md](rust/user/README.md)). The tests stay in C
-  (`user/usertests.c`), so that the same test program runs on both the
-  C and the Rust kernel.
+- `user/`: the user programs and their library, a Rust crate whose
+  sources are in `user/src/` (see [user/README.md](user/README.md)).
+  The tests stay in C (`user/usertests.c`), so that the same test
+  program runs on both the C and the Rust kernel.
 - The original C version is upstream xv6-riscv; the port starts from
   its commit `fa2ddcb`, and the `riscv` branch of this repository
   follows upstream.

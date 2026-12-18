@@ -7,7 +7,7 @@ autobins = false
 
 [dependencies]
 # The on-disk format, shared with mkfs.
-fs_layout = { path = "fs_layout" }
+fs_layout = { path = "../fs_layout" }
 
 [lib]
 crate-type = ["staticlib"]

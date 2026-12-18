@@ -1,3 +1,5 @@
+# The kernel and the user programs (user/.cargo/config.toml) are built
+# for RISC-V; mkfs, for the build machine, has no such file.
 [build]
 target = "riscv64gc-unknown-none-elf"
 

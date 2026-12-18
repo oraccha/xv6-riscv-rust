@@ -1,0 +1,7 @@
+[build]
+target = "riscv64gc-unknown-none-elf"
+
+[target.riscv64gc-unknown-none-elf]
+# As for the kernel (kernel/.cargo/config.toml): medany code model, no
+# PIE, frame pointers for backtraces.
+rustflags = ["-C", "code-model=medium", "-C", "relocation-model=static", "-C", "force-frame-pointers=yes"]

@@ -5,7 +5,7 @@ edition = "2024"
 description = "Make an xv6 file system image (runs on the build machine)"
 
 [dependencies]
-fs_layout = { path = "../rust/fs_layout" }
+fs_layout = { path = "../fs_layout" }
 
 [profile.release]
 debug = false

@@ -68,21 +68,20 @@ endif
 
 LDFLAGS = -z max-page-size=4096
 
-# Rust parts of the kernel (rust/), built as a static library.
-# All of the kernel's C code is now implemented in rust/src/; only the
-# assembly files above remain.
+# The kernel is a Rust crate (kernel/Cargo.toml, kernel/src/), built as
+# a static library and linked with the assembly files above.
 #
 # make runs cargo only when a Rust source changed, as it runs gcc only
 # when a C source did, so an up-to-date "make qemu" starts at once (the
 # crash tests rely on that) and does not remake fs.img.
 CARGO = cargo
-RUSTLIB = rust/target/riscv64gc-unknown-none-elf/release/libkernel_rs.a
-FS_LAYOUT = rust/fs_layout/Cargo.toml $(wildcard rust/fs_layout/src/*.rs)
-RUST_SRCS = rust/Cargo.toml rust/Cargo.lock rust/.cargo/config.toml \
-	$(wildcard rust/src/*.rs) $(FS_LAYOUT)
+RUSTLIB = $K/target/riscv64gc-unknown-none-elf/release/libkernel_rs.a
+FS_LAYOUT = fs_layout/Cargo.toml $(wildcard fs_layout/src/*.rs)
+RUST_SRCS = $K/Cargo.toml $K/Cargo.lock $K/.cargo/config.toml \
+	$(wildcard $K/src/*.rs) $(FS_LAYOUT)
 
 $(RUSTLIB): $(RUST_SRCS)
-	cd rust && $(CARGO) build --release
+	cd $K && $(CARGO) build --release
 	touch $@
 
 $K/kernel: $(OBJS) $(RUSTLIB) $K/kernel.ld
@@ -109,21 +108,22 @@ $U/usys.S : $U/usys.pl
 $U/usys.o : $U/usys.S
 	$(CC) $(CFLAGS) -c -o $U/usys.o $U/usys.S
 
-# The user programs other than the tests are in Rust (rust/user/), as
-# one crate with a binary per program (the C versions are upstream).
+# The user programs other than the tests are in Rust (user/Cargo.toml,
+# user/src/), one crate with a binary per program (the C versions are
+# upstream).
 # Each binary goes into fs.img without its debug information; the .asm
 # listing is made from the full one.
-RUSTUSER = rust/user/target/riscv64gc-unknown-none-elf/release
+RUSTUSER = $U/target/riscv64gc-unknown-none-elf/release
 RUPROGS = cat echo forktest grep init kill ln ls mkdir rm sh stressfs grind wc \
 	zombie logstress forphan dorphan sync
 
-RUSTUSER_SRCS = rust/user/Cargo.toml rust/user/Cargo.lock rust/user/build.rs \
-	rust/.cargo/config.toml $U/user.ld \
-	$(wildcard rust/user/src/*.rs rust/user/src/bin/*.rs)
-RUSTUSER_BUILT = rust/user/target/.built
+RUSTUSER_SRCS = $U/Cargo.toml $U/Cargo.lock $U/build.rs \
+	$U/.cargo/config.toml $U/user.ld \
+	$(wildcard $U/src/*.rs $U/src/bin/*.rs)
+RUSTUSER_BUILT = $U/target/.built
 
 $(RUSTUSER_BUILT): $(RUSTUSER_SRCS)
-	cd rust/user && $(CARGO) build --release
+	cd $U && $(CARGO) build --release
 	touch $@
 
 $(addprefix $U/_,$(RUPROGS)): $U/_%: $(RUSTUSER_BUILT)
@@ -132,7 +132,7 @@ $(addprefix $U/_,$(RUPROGS)): $U/_%: $(RUSTUSER_BUILT)
 	$(OBJDUMP) -t $(RUSTUSER)/$* | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/$*.sym
 
 # mkfs runs on the build machine; it is in Rust too (mkfs/), and shares
-# the on-disk format with the kernel (rust/fs_layout/).
+# the on-disk format with the kernel (fs_layout/).
 mkfs/mkfs: mkfs/Cargo.toml mkfs/Cargo.lock $(wildcard mkfs/src/*.rs) $(FS_LAYOUT)
 	cd mkfs && $(CARGO) build --release
 	cp mkfs/target/release/mkfs mkfs/mkfs
@@ -160,8 +160,8 @@ clean:
 	mkfs/mkfs .gdbinit \
         $U/usys.S \
 	$(UPROGS)
-	cd rust && $(CARGO) clean
-	cd rust/user && $(CARGO) clean
+	cd $K && $(CARGO) clean
+	cd $U && $(CARGO) clean
 	cd mkfs && $(CARGO) clean
 
 # try to generate a unique GDB port

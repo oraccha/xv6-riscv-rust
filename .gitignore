@@ -10,6 +10,7 @@ _*
 /user/usys.S
 .gdbinit
 TAGS
-/rust/target
-/rust/user/target
+/kernel/target
+/user/target
+/fs_layout/target
 /mkfs/target
